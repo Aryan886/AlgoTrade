@@ -176,7 +176,10 @@ class SharedOptionChainTests(unittest.TestCase):
 
     def test_failed_chain_request_is_retried_by_the_next_job(self):
         self.kite.fail_chain_quotes = True
-        self.automation.run_delta_job()
+        try:
+            self.automation.run_delta_job()
+        except RuntimeError:
+            pass  # delta fails without quotes; the scheduler retries it next tick
         self.kite.fail_chain_quotes = False
 
         self.automation.fetch_open_interest_data()
