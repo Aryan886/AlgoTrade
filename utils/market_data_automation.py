@@ -1,8 +1,11 @@
-import schedule
 import time
 import threading
 import logging
+from concurrent.futures import ThreadPoolExecutor, wait
+from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Callable, List, Tuple
+from config.config import CONFIG
 from utils.data_fetcher import fetch_and_save_data, fetch_and_save_equity 
 from utils.vix_fetcher import calculate_and_store_vix
 from utils.open_interest_fetcher import fetch_and_store_open_interest
@@ -73,20 +76,6 @@ def calculate_vix_separately():
     except Exception as e:
         logger.error(f"Error in separate VIX calculation: {e}")
 
-def calculate_high_accuracy_delta():
-    """Calculate high-accuracy delta using Black-Scholes formula"""
-    try:
-        logger.info("Starting high-accuracy delta calculation...")
-        delta_data = calculate_and_store_high_accuracy_delta("NIFTY50")
-        if delta_data:
-            spot_price = delta_data.get('spot_price', 0)
-            strike_band = delta_data.get('strike_band', [])
-            #logger.info(f"High-accuracy delta calculated: Spot={spot_price}, Strikes={strike_band}")
-        else:
-            logger.warning("High-accuracy delta calculation failed")
-    except Exception as e:
-        logger.error(f"Error in high-accuracy delta calculation: {e}")
-
 """
 
 def generate_and_store_signals(df, symbol="NIFTY50"):
@@ -131,6 +120,42 @@ def run_trading_strategy():
         logger.error(f"Error running trading strategy: {e}")
 
 
+@dataclass(frozen=True)
+class FetchJob:
+    """
+    A data job that runs on clock boundaries: every `every_minutes` minutes,
+    shifted by `at_minute` (minutes past midnight). 5m data runs at :00, :05...;
+    1h data (every 60, at 15) runs at :15 past each hour.
+    """
+    name: str
+    func: Callable[[], object]
+    every_minutes: int = 1
+    at_minute: int = 0
+
+    def is_scheduled(self, minute: datetime) -> bool:
+        minutes_since_midnight = minute.hour * 60 + minute.minute
+        return (minutes_since_midnight - self.at_minute) % self.every_minutes == 0
+
+
+def next_tick(now: datetime, last_minute: Optional[datetime], offset_seconds: float) -> Tuple[datetime, datetime]:
+    """
+    Return (minute, fire_at) for the next tick.
+
+    Each minute gets exactly one tick, fired `offset_seconds` after the minute
+    starts. If that moment has already passed and the minute has not had its
+    tick (startup, or the previous tick overran), it fires now, late. A minute
+    that already had its tick is never run again.
+    """
+    minute = now.replace(second=0, microsecond=0)
+    fire_at = minute + timedelta(seconds=offset_seconds)
+    if now < fire_at:
+        return minute, fire_at
+    if last_minute is None or minute > last_minute:
+        return minute, now
+    minute += timedelta(minutes=1)
+    return minute, minute + timedelta(seconds=offset_seconds)
+
+
 class MarketDataAutomation:
     def __init__(self):
         self.is_running = False
@@ -160,7 +185,7 @@ class MarketDataAutomation:
             '2025-12-25',  # Christmas
         ]
         
-        # Track last successful fetch times to avoid duplicate calls
+        # Last successful fetch per stream (shown in the status report)
         self.last_fetch_times: Dict[str, Optional[datetime]] = {
             '1m': None,
             '5m': None,
@@ -168,18 +193,23 @@ class MarketDataAutomation:
             '1h': None,
             'oi': None
         }
-        
-        # Minimum intervals between fetches to avoid API rate limits
-        self.min_intervals = {
-            '1m': 60,    # 1 minute
-            '5m': 300,   # 5 minutes
-            '15m': 900,  # 15 minutes
-            '1h': 3600,  # 1 hour
-            'oi': 60     # 1 minute
-        }
 
-        # (name, duration, ok) for each job run in the current scheduler pass
-        self._cycle_job_results = []
+        # Scheduler settings: one tick per minute, a few seconds after the boundary.
+        self.tick_offset_seconds = CONFIG.get("SCHEDULER_TICK_OFFSET_SECONDS", 3)
+        self.fetch_timeout_seconds = CONFIG.get("SCHEDULER_FETCH_TIMEOUT_SECONDS", 40)
+
+        # Filled in by setup_schedule():
+        # fetch lanes run concurrently; the jobs inside one lane run in order.
+        self._fetch_lanes: List[Tuple[str, List[FetchJob]]] = []
+        self._strategy_jobs: List[Tuple[str, Callable[[], object]]] = []
+
+        # Data jobs that failed and are retried on the next tick.
+        self._retry_next_tick = set()
+        self._retry_lock = threading.Lock()
+        # Lane still working from an earlier tick, by lane name.
+        self._lane_futures = {}
+        self._executor: Optional[ThreadPoolExecutor] = None
+        self._stop_event = threading.Event()
     
     def is_market_holiday(self, date=None):
         """Check if the given date is a market holiday"""
@@ -205,50 +235,19 @@ class MarketDataAutomation:
         
         return market_start <= current_time <= market_end
     
-    def should_fetch_data(self, interval):
-        """Check if we should fetch data based on last fetch time and minimum interval"""
-        last_fetch = self.last_fetch_times[interval]
-        if last_fetch is None:
-            return True
-            
-        time_since_last = (datetime.now() - last_fetch).total_seconds()
-        return time_since_last >= self.min_intervals[interval]
-    
-    def fetch_data_with_retry(self, interval, max_retries=3):
-        """Fetch data with retry logic - INCLUDES signal generation"""
-        if not self.is_market_open():
-            logger.info(f"Market is closed, skipping {interval} data fetch")
-            return None
-            
-        if not self.should_fetch_data(interval):
-            logger.debug(f"Skipping {interval} fetch - too soon since last fetch")
-            return None
-            
-        for attempt in range(max_retries):
-            try:
-               # logger.info(f"Fetching {interval} data (attempt {attempt + 1}/{max_retries})...")
-                _, df = fetch_and_save_data(intervals=[interval], return_interval=interval)
-                
-                if df is not None and not df.empty:
-                    self.last_fetch_times[interval] = datetime.now()
-                    logger.info(f"Successfully fetched {len(df)} rows of {interval} data")
-                    logger.info(f"Stored {interval} market data successfully")
-                    
-                    # Generate and store signals
-                    #generate_and_store_signals(df, "NIFTY50")
-                    
-                    return df
-                else:
-                    logger.warning(f"Failed to fetch {interval} data - empty result")
-                    
-            except Exception as e:
-                logger.error(f"Error fetching {interval} data (attempt {attempt + 1}): {e}")
-                if attempt < max_retries - 1:
-                    time.sleep(5 * (attempt + 1))  # Exponential backoff
-                    
-        logger.error(f"Failed to fetch {interval} data after {max_retries} attempts")
-        return None
-    
+    def fetch_candles(self, interval):
+        """
+        Fetch and store one interval's NIFTY candles, in a single attempt.
+        Raises on failure; the scheduler retries the job on the next tick
+        instead of sleeping here and holding up every other job.
+        """
+        _, df = fetch_and_save_data(intervals=[interval], return_interval=interval)
+        if df is None or df.empty:
+            raise RuntimeError(f"no {interval} candles returned")
+        self.last_fetch_times[interval] = datetime.now()
+        logger.info(f"Stored {len(df)} rows of {interval} data")
+        return df
+
     def fetch_equity_with_retry(self, interval, max_retries=3):
         """Fetch equity data with retry logic"""
         if not self.is_market_open():
@@ -274,48 +273,22 @@ class MarketDataAutomation:
         logger.error(f"Failed to fetch {interval} equity data after {max_retries} attempts")
         return None
 
-    def fetch_open_interest_with_retry(self, max_retries=3):
-        """Fetch NIFTY option open-interest snapshots without blocking other jobs."""
-        if not self.is_market_open():
-            logger.info("Market is closed, skipping NIFTY OI fetch")
-            return None
-
-        if not self.should_fetch_data('oi'):
-            logger.debug("Skipping OI fetch - too soon since last fetch")
-            return None
-
-        for attempt in range(max_retries):
-            try:
-                stored = fetch_and_store_open_interest("NIFTY50")
-                if stored:
-                    self.last_fetch_times['oi'] = datetime.now()
-                    logger.info(f"Successfully stored {stored} NIFTY OI rows")
-                    return stored
-                logger.warning("NIFTY OI fetch returned no stored rows")
-            except Exception as e:
-                logger.error(f"Error fetching NIFTY OI (attempt {attempt + 1}): {e}")
-                if attempt < max_retries - 1:
-                    time.sleep(5 * (attempt + 1))
-
-        logger.error(f"Failed to fetch NIFTY OI after {max_retries} attempts")
-        return None
-
     def fetch_1m_data(self):
         """Fetch 1-minute data"""
-        return self.fetch_data_with_retry('1m')
-    
+        return self.fetch_candles('1m')
+
     def fetch_5m_data(self):
         """Fetch 5-minute data"""
-        return self.fetch_data_with_retry('5m')
-    
+        return self.fetch_candles('5m')
+
     def fetch_15m_data(self):
         """Fetch 15-minute data"""
-        return self.fetch_data_with_retry('15m')
+        return self.fetch_candles('15m')
 
     def fetch_1h_data(self):
         """Fetch 1-hour data"""
-        return self.fetch_data_with_retry('1h')
-    
+        return self.fetch_candles('1h')
+
     def fetch_1m_equity_data(self):
         """Fetch 1minute equity data"""
         return self.fetch_equity_with_retry('1m')
@@ -329,20 +302,28 @@ class MarketDataAutomation:
         return self.fetch_equity_with_retry('15m')
 
     def run_vix_job(self):
-        """VIX calculation, only while the market is open."""
-        if not self.is_market_open():
-            return
-        calculate_vix_separately()
+        """VIX calculation from the shared option-chain quotes. Raises on failure."""
+        vix_value = calculate_and_store_vix("NIFTY50")
+        if not vix_value:
+            raise RuntimeError("VIX calculation returned no value")
+        logger.info(f"VIX calculated: {vix_value:.2f}")
+        return vix_value
 
     def run_delta_job(self):
-        """High-accuracy delta snapshot, only while the market is open."""
-        if not self.is_market_open():
-            return
-        calculate_high_accuracy_delta()
+        """High-accuracy (Black-Scholes) delta snapshot. Raises on failure."""
+        delta_data = calculate_and_store_high_accuracy_delta("NIFTY50")
+        if not delta_data:
+            raise RuntimeError("delta calculation returned no data")
+        return delta_data
 
     def fetch_open_interest_data(self):
-        """Fetch NIFTY option open-interest snapshot."""
-        return self.fetch_open_interest_with_retry()
+        """Fetch and store one NIFTY option open-interest snapshot. Raises on failure."""
+        stored = fetch_and_store_open_interest("NIFTY50")
+        if not stored:
+            raise RuntimeError("OI fetch stored no rows")
+        self.last_fetch_times['oi'] = datetime.now()
+        logger.info(f"Stored {stored} NIFTY OI rows")
+        return stored
 
     def use_oi_nifty_strategy(self, current_time=None):
         current_time = current_time or datetime.now()
@@ -634,117 +615,201 @@ class MarketDataAutomation:
         except Exception as e:
             return {'error': f'Error getting paper trading status: {e}'}
         
-    def _timed(self, name, job):
-        """Wrap a scheduled job so every run logs its name, start, duration and outcome."""
-        def run_timed_job():
-            started_at = datetime.now()
-            started = time.perf_counter()
-            error = None
-            try:
-                job()
-            except Exception as e:
-                # A failing job must not abort the rest of the pass.
-                error = e
-            duration = time.perf_counter() - started
-            self._cycle_job_results.append((name, duration, error is None))
-            line = f"JOB name={name} start={started_at:%H:%M:%S} duration={duration:.3f}s"
-            if error is None:
-                logger.info(f"{line} status=ok")
-            else:
-                logger.error(f"{line} status=failed error={error}")
+    def _run_job(self, name, job, results):
+        """Run one job, log its name, start, duration and outcome, and return whether it succeeded."""
+        started_at = datetime.now()
+        started = time.perf_counter()
+        error = None
+        try:
+            job()
+        except Exception as e:
+            # A failing job must not abort the rest of the tick.
+            error = e
+        duration = time.perf_counter() - started
+        results.append((name, duration, error is None))
+        line = f"JOB name={name} start={started_at:%H:%M:%S} duration={duration:.3f}s"
+        if error is None:
+            logger.info(f"{line} status=ok")
+        else:
+            logger.error(f"{line} status=failed error={error}")
+        return error is None
 
-        return run_timed_job
+    def _run_lane(self, jobs, results):
+        """Run a lane's due jobs in order. Failed jobs are marked for the next tick."""
+        failed = []
+        for job in jobs:
+            ok = self._run_job(job.name, job.func, results)
+            with self._retry_lock:
+                if ok:
+                    self._retry_next_tick.discard(job.name)
+                else:
+                    self._retry_next_tick.add(job.name)
+                    failed.append(job.name)
+        return failed
 
-    def run_cycle(self, started_at=None):
-        """Run every due job once and log one summary line for the pass."""
+    def _due_jobs(self, jobs, minute):
+        with self._retry_lock:
+            retry = set(self._retry_next_tick)
+        return [job for job in jobs if job.is_scheduled(minute) or job.name in retry]
+
+    def _run_fetch_stage(self, minute, results):
+        """
+        Stage 1: run every due data job, the lanes concurrently.
+        Returns the names of jobs whose data was not stored this minute.
+        """
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(
+                max_workers=max(1, len(self._fetch_lanes)), thread_name_prefix="fetch"
+            )
+
+        missing = []
+        submitted = {}
+        for lane_name, jobs in self._fetch_lanes:
+            due = self._due_jobs(jobs, minute)
+            if not due:
+                continue
+            names = [job.name for job in due]
+            running = self._lane_futures.get(lane_name)
+            if running is not None and not running.done():
+                # Never start a lane twice; its jobs are tried again next tick.
+                logger.warning(
+                    f"LANE {lane_name} is still running from an earlier tick; "
+                    f"skipping {', '.join(names)} this minute"
+                )
+                with self._retry_lock:
+                    self._retry_next_tick.update(names)
+                missing.extend(names)
+                continue
+            future = self._executor.submit(self._run_lane, due, results)
+            self._lane_futures[lane_name] = future
+            submitted[future] = (lane_name, names)
+
+        if not submitted:
+            return missing
+
+        done, not_done = wait(submitted, timeout=self.fetch_timeout_seconds)
+        for future in done:
+            missing.extend(future.result())
+        for future in not_done:
+            lane_name, names = submitted[future]
+            # The lane keeps running in the background; strategies won't wait for it.
+            logger.warning(
+                f"LANE {lane_name} did not finish within {self.fetch_timeout_seconds}s "
+                f"({', '.join(names)}); continuing without it"
+            )
+            missing.extend(names)
+        return missing
+
+    def _run_strategy_stage(self, results):
+        """Stage 2: strategies and paper-trading cycles, once, on the data just stored."""
+        for name, job in self._strategy_jobs:
+            self._run_job(name, job, results)
+
+    def run_tick(self, minute, started_at=None):
+        """
+        Run one minute's work: data jobs first, then strategies on that data.
+        Strategies always run, even if some data is missing, so open positions
+        keep being managed; a STALE warning names what was not stored.
+        """
         started_at = started_at or datetime.now()
         started = time.perf_counter()
-        self._cycle_job_results = []
+        results = []
 
-        schedule.run_pending()
+        missing = []
+        if self.is_market_open():
+            missing = self._run_fetch_stage(minute, results)
+        fetch_duration = time.perf_counter() - started
 
-        results = self._cycle_job_results
-        if not results:
-            return
+        if missing:
+            logger.warning(
+                f"STALE minute={minute:%H:%M} not stored: {', '.join(sorted(set(missing)))}; "
+                f"strategies run on the last stored data"
+            )
+
+        self._run_strategy_stage(results)
+
         duration = time.perf_counter() - started
-        late = started_at.second + started_at.microsecond / 1_000_000
+        late = (started_at - minute).total_seconds()
         failed = sum(1 for _, _, ok in results if not ok)
         logger.info(
-            f"CYCLE start={started_at:%H:%M:%S} late={late:.1f}s "
-            f"duration={duration:.3f}s jobs={len(results)} failed={failed}"
+            f"CYCLE minute={minute:%H:%M} start={started_at:%H:%M:%S} late={late:.1f}s "
+            f"fetch={fetch_duration:.3f}s duration={duration:.3f}s "
+            f"jobs={len(results)} failed={failed}"
         )
 
-    def setup_schedule(self):
-        """Setup the schedule for data fetching"""
-        # Clear any existing schedules
-        schedule.clear()
-        
-        # Market option data fetching (every minute/5min/15min)
-        schedule.every().minute.do(self._timed("fetch_1m_data", self.fetch_1m_data))
-        schedule.every(5).minutes.do(self._timed("fetch_5m_data", self.fetch_5m_data))
-        schedule.every(15).minutes.do(self._timed("fetch_15m_data", self.fetch_15m_data))
-        schedule.every().hour.at(":15").do(self._timed("fetch_1h_data", self.fetch_1h_data))
-        
-        # Equity data fetching (every minute/5min/15min)
-        #schedule.every().minute.do(self.fetch_1m_equity_data)   
-        #schedule.every(5).minutes.do(self.fetch_5m_equity_data)
-        #schedule.every(15).minutes.do(self.fetch_15m_equity_data)
-        
-        # VIX calculation (every 5 minutes, independent of market data)
-        schedule.every(5).minutes.do(self._timed("run_vix_job", self.run_vix_job))
-        
-        # High-accuracy delta calculation (for delta neutral strategies)
-        schedule.every().minute.do(self._timed("run_delta_job", self.run_delta_job))
+        next_tick_at = minute + timedelta(minutes=1, seconds=self.tick_offset_seconds)
+        finished_at = started_at + timedelta(seconds=duration)
+        if finished_at > next_tick_at:
+            logger.warning(
+                f"OVERRUN minute={minute:%H:%M} finished at {finished_at:%H:%M:%S}, "
+                f"{(finished_at - next_tick_at).total_seconds():.1f}s past the next tick"
+            )
+        return results
 
-        # NIFTY option open interest snapshots (independent append-only stream)
-        schedule.every().minute.do(self._timed("fetch_open_interest_data", self.fetch_open_interest_data))
-        
+    def setup_schedule(self):
+        """Define the per-minute data lanes and strategy jobs."""
+        # Lanes run concurrently. Two candle lanes keep at most two historical-data
+        # requests in flight (Kite allows about three per second); the option-chain
+        # jobs stay in one lane, in order, so they share one quote set per minute.
+        self._fetch_lanes = [
+            ("candles_1m", [
+                FetchJob("fetch_1m_data", self.fetch_1m_data),
+            ]),
+            ("candles_slow", [
+                FetchJob("fetch_5m_data", self.fetch_5m_data, every_minutes=5),
+                FetchJob("fetch_15m_data", self.fetch_15m_data, every_minutes=15),
+                FetchJob("fetch_1h_data", self.fetch_1h_data, every_minutes=60, at_minute=15),
+            ]),
+            ("option_chain", [
+                FetchJob("run_delta_job", self.run_delta_job),
+                FetchJob("fetch_open_interest_data", self.fetch_open_interest_data),
+                FetchJob("run_vix_job", self.run_vix_job, every_minutes=5),
+            ]),
+        ]
+
+        # Equity data jobs (fetch_*_equity_data) are disabled.
         # The Donchian strategy runs inside run_paper_trading_cycle only; a second
         # log-only run doubled the work and could trip the signal cooldown first.
+        self._strategy_jobs = [
+            ("run_paper_trading_cycle", self.run_paper_trading_cycle),
+            ("run_sma_paper_trading_cycle", self.run_sma_paper_trading_cycle),
+            ("run_nifty_paper_trading_cycle", self.run_nifty_paper_trading_cycle),
+        ]
+        with self._retry_lock:
+            self._retry_next_tick.clear()
 
-        #PAPER TRADING - Run every minute during market hours
-        schedule.every().minute.do(self._timed("run_paper_trading_cycle", self.run_paper_trading_cycle))
-        
-        #SMA PAPER TRADING - Run every minute during market hours
-        schedule.every().minute.do(self._timed("run_sma_paper_trading_cycle", self.run_sma_paper_trading_cycle))
+        logger.info(
+            f"Schedule setup completed: one tick per minute at :{self.tick_offset_seconds:02.0f}s"
+        )
+        logger.info("- Stage 1 (concurrent, market hours only):")
+        logger.info("    candles_1m:   1m candles every minute")
+        logger.info("    candles_slow: 5m every 5 min, 15m every 15 min, 1h at :15")
+        logger.info("    option_chain: delta + OI every minute, VIX every 5 min")
+        logger.info("- Stage 2 (after stage 1): Donchian, SMA and Nifty paper trading")
+        logger.info("- A failed data job is retried on the next tick")
 
-        #Equity PAPER TRADING - Run every minute during market hours
-        #schedule.every().minute.do(self.run_equity_paper_trading_cycle)
-
-        #Nifty Options PAPER TRADING - Run every minute during market hours
-        schedule.every().minute.do(self._timed("run_nifty_paper_trading_cycle", self.run_nifty_paper_trading_cycle))
-
-        logger.info("Schedule setup completed:")
-        logger.info("- 1m data: Every minute (during market hours)")
-        logger.info("- 5m data: Every 5 minutes (during market hours)")
-        logger.info("- 15m data: Every 15 minutes (during market hours)")
-        logger.info("- 1h data: Every hour at :15 (during market hours)")
-        logger.info("- VIX calculation: Every 5 minutes (independent)")
-        logger.info("- High-accuracy delta: Every minute (Black-Scholes)")
-        logger.info("- NIFTY option OI: Every minute (nearest expiry, ATM +/- 300)")
-        logger.info("- Donchian Paper Trading: Every minute")
-        logger.info("- SMA Paper Trading: Every minute")
-        logger.info("- Nifty Options Paper Trading: Every minute")
-        logger.info("- Signal generation: Integrated with data fetching")
-    
     def run_scheduler(self):
-        """Run the scheduler in a separate thread"""
+        """Run one tick per minute, aligned to the wall clock, until stopped."""
         logger.info("Starting market data automation...")
         self.is_running = True
-        
+        last_minute = None
+
         while self.is_running:
+            minute, fire_at = next_tick(datetime.now(), last_minute, self.tick_offset_seconds)
+            delay = (fire_at - datetime.now()).total_seconds()
+            if delay > 0 and self._stop_event.wait(delay):
+                break
             try:
-                self.run_cycle()
-                time.sleep(1)
+                self.run_tick(minute)
             except KeyboardInterrupt:
                 logger.info("Received interrupt signal")
                 break
             except Exception as e:
-                logger.error(f"Error in scheduler: {e}")
-                time.sleep(5)
-        
+                logger.error(f"Error in scheduler tick for {minute:%H:%M}: {e}")
+            last_minute = minute
+
         logger.info("Market data automation stopped")
-    
+
     def start(self):
         """Start the market data automation"""
         if self.is_running:
@@ -767,6 +832,7 @@ class MarketDataAutomation:
         self.setup_schedule()
         
         # Start scheduler in a separate thread
+        self._stop_event.clear()
         self.scheduler_thread = threading.Thread(target=self.run_scheduler)
         self.scheduler_thread.daemon = False
         self.scheduler_thread.start()
@@ -778,6 +844,15 @@ class MarketDataAutomation:
         """Stop the market data automation"""
         logger.info("Stopping market data automation...")
         self.is_running = False
+        self._stop_event.set()
+
+        # Let the tick in progress finish before closing positions under it.
+        if self.scheduler_thread and self.scheduler_thread.is_alive():
+            logger.info("Waiting for the current tick to finish...")
+            self.scheduler_thread.join(timeout=self.fetch_timeout_seconds + 20)
+        if self._executor is not None:
+            self._executor.shutdown(wait=False)
+            self._executor = None
 
         if self.paper_trader.has_active_position():
             logger.info("Closing Donchian paper trading position due to system shutdown")
@@ -787,8 +862,6 @@ class MarketDataAutomation:
             logger.info("Closing SMA paper trading position due to system shutdown")
             self.sma_trader.close_position("all")
 
-        if self.scheduler_thread and self.scheduler_thread.is_alive():
-            self.scheduler_thread.join(timeout=5)
         logger.info("Market data automation stopped")
     
     def get_status(self):

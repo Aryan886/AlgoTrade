@@ -2,6 +2,7 @@
 from kiteconnect import KiteConnect, KiteTicker
 from utils.utility import load_config
 import os
+import threading
 import weakref
 from datetime import date
 
@@ -41,6 +42,8 @@ ACCESS_TOKEN_FILE = "access_token.txt"
 # Instrument lists per client: {kite: {exchange: (day, instruments)}}.
 # Keyed weakly so a replaced client (new login) drops its lists.
 _instrument_cache = weakref.WeakKeyDictionary()
+# Data jobs run in parallel threads; one download per day, not one per thread.
+_instrument_lock = threading.Lock()
 
 
 def get_instruments(kite, exchange, today=None):
@@ -50,23 +53,25 @@ def get_instruments(kite, exchange, today=None):
     the multi-megabyte dump every minute is pure overhead.
     """
     today = today or date.today()
-    try:
-        per_client = _instrument_cache.setdefault(kite, {})
-    except TypeError:
-        # Client object cannot be weakly referenced; skip caching.
-        return kite.instruments(exchange)
+    with _instrument_lock:
+        try:
+            per_client = _instrument_cache.setdefault(kite, {})
+        except TypeError:
+            # Client object cannot be weakly referenced; skip caching.
+            return kite.instruments(exchange)
 
-    cached = per_client.get(exchange)
-    if cached is not None and cached[0] == today:
-        return list(cached[1])
+        cached = per_client.get(exchange)
+        if cached is not None and cached[0] == today:
+            return list(cached[1])
 
-    instruments = kite.instruments(exchange)
-    per_client[exchange] = (today, instruments)
-    return list(instruments)
+        instruments = kite.instruments(exchange)
+        per_client[exchange] = (today, instruments)
+        return list(instruments)
 
 # One client per access token, shared by every caller in the process.
 _cached_kite = None
 _cached_token = None
+_kite_lock = threading.Lock()
 
 
 def reset_kite_cache():
@@ -89,15 +94,16 @@ def kite_from_saved_token():
         with open(ACCESS_TOKEN_FILE, "r") as f:
             access_token = f.read().strip()
 
-        if _cached_kite is not None and access_token == _cached_token:
-            return _cached_kite
+        with _kite_lock:
+            if _cached_kite is not None and access_token == _cached_token:
+                return _cached_kite
 
-        secrets = load_config()
-        kite = KiteConnect(api_key=secrets['api_key'])
-        kite.set_access_token(access_token)
-        _cached_kite = kite
-        _cached_token = access_token
-        return kite
+            secrets = load_config()
+            kite = KiteConnect(api_key=secrets['api_key'])
+            kite.set_access_token(access_token)
+            _cached_kite = kite
+            _cached_token = access_token
+            return kite
     except FileNotFoundError:
         print("Access token file not found. Please run login_kite() first to generate a new token.")
         return None

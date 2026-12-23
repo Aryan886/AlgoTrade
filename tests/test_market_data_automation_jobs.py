@@ -1,11 +1,10 @@
 import os
 import sys
 import unittest
+from datetime import datetime
 from unittest.mock import Mock, patch
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-import schedule
 
 from utils.market_data_automation import MarketDataAutomation
 
@@ -19,14 +18,14 @@ def _build_automation():
         return MarketDataAutomation()
 
 
-class ScheduledJobsTests(unittest.TestCase):
-    def setUp(self):
-        self.addCleanup(schedule.clear)
+# 10:15 is a 5m, 15m and 1h boundary, so every job is due.
+EVERY_JOB_DUE = datetime(2026, 11, 11, 10, 15)
 
+
+class ScheduledJobsTests(unittest.TestCase):
     def _run_every_scheduled_job(self, automation):
         automation.setup_schedule()
-        for job in schedule.get_jobs():
-            job.job_func()
+        automation.run_tick(EVERY_JOB_DUE)
 
     def test_donchian_strategy_runs_once_per_cycle(self):
         automation = _build_automation()
@@ -77,9 +76,6 @@ class ScheduledJobsTests(unittest.TestCase):
 
 
 class StartupTests(unittest.TestCase):
-    def setUp(self):
-        self.addCleanup(schedule.clear)
-
     def _start(self, prepare):
         automation = _build_automation()
         automation.test_connection = Mock(return_value=True)
@@ -159,7 +155,8 @@ class BrokerUsageTests(unittest.TestCase):
         automation.is_market_open = Mock(return_value=True)
         kite = _FakeKite(spot_available=False)  # VIX run stops right after the spot lookup
 
-        with patch("utils.vix_fetcher.kite_from_saved_token", return_value=kite):
+        with patch("utils.vix_fetcher.kite_from_saved_token", return_value=kite), \
+             self.assertRaises(RuntimeError):  # no spot price, so no VIX: reported as a failure
             automation.run_vix_job()
 
         self.assertEqual(kite.quote_calls, ["NSE:NIFTY 50"])

@@ -25,4 +25,6 @@ CONFIG = {
     "OI_EXPIRY_MODE": "nearest_only",
     "OI_FETCH_INTERVAL_SECONDS": 60,
     "SAVE_CANDLE_CSV": False,     # Write a CSV of the candle frame on every fetch (debugging only)
+    "SCHEDULER_TICK_OFFSET_SECONDS": 3,    # Tick this long after each minute boundary (lets Kite publish the closed candle)
+    "SCHEDULER_FETCH_TIMEOUT_SECONDS": 40, # Strategies stop waiting for data jobs after this long
 } 
