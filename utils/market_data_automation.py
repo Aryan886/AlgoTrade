@@ -821,8 +821,10 @@ class MarketDataAutomation:
             logger.error("Connection test failed. Please check your Kite API credentials.")
             return
         
-        # One-time database tuning (WAL journal, lookup indexes). A failure here
-        # must not stop trading; the loop still works, just slower.
+        # The one schema step: tables, column migrations, WAL journal, lookup
+        # indexes. The per-minute writers never create or alter schema. A failure
+        # here (say, the database is briefly locked) must not stop trading: an
+        # existing database already has its tables.
         try:
             prepare_database()
         except Exception as e:

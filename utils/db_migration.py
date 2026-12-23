@@ -5,8 +5,9 @@ Adds VIX column to existing market data tables
 
 import sqlite3
 import os
+from config.config import DB_PATH
 
-def migrate_add_vix_column(db_path='db/trading_bot.db'):
+def migrate_add_vix_column(db_path=DB_PATH):
     """
     Adds vix_value column to existing market data tables.
     This preserves existing data while adding the new column.
@@ -48,7 +49,7 @@ def migrate_add_vix_column(db_path='db/trading_bot.db'):
     conn.close()
     print("\nMigration completed!")
 
-def migrate_add_sl_sh_columns(db_path='db/trading_bot.db'):
+def migrate_add_sl_sh_columns(db_path=DB_PATH):
     """
     Adds SL and SH columns to existing market data tables.
     This preserves existing data while adding the new columns.
@@ -97,7 +98,7 @@ def migrate_add_sl_sh_columns(db_path='db/trading_bot.db'):
     conn.close()
     print("\nMigration completed!")
 
-def verify_migration(db_path='db/trading_bot.db'):
+def verify_migration(db_path=DB_PATH):
     """
     Verifies that all market data tables have the vix_value column.
     """
@@ -122,7 +123,7 @@ def verify_migration(db_path='db/trading_bot.db'):
     
     conn.close()
 
-def verify_sl_sh_migration(db_path='db/trading_bot.db'):
+def verify_sl_sh_migration(db_path=DB_PATH):
     """
     Verifies that all market data tables have the SL and SH columns.
     """

@@ -1,10 +1,15 @@
 import sqlite3
 import pandas as pd
 from datetime import datetime, timedelta
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # run as a script from anywhere
+from config.config import DB_PATH
 
 def check_vix_entries():
     """Check VIX data entries in the database"""
-    conn = sqlite3.connect("db/trading_bot.db")
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
 
     # Check vix_data table
@@ -48,7 +53,7 @@ def check_vix_entries():
 
 def check_vix_trends():
     """Check VIX trends over the last few days"""
-    conn = sqlite3.connect("db/trading_bot.db")
+    conn = sqlite3.connect(DB_PATH)
     
     # Get VIX data from the last 7 days
     end_date = datetime.now()

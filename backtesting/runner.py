@@ -16,6 +16,7 @@ from backtesting.backtest_oi_bot import BacktestableOIBot
 from backtesting.exceptions import BacktestDataCoverageError, StrictBacktestDataError
 from backtesting.metrics import TradeLog, MetricsCalculator, BacktestResult
 from backtesting.trade_logger import BacktestTradeLogger, NullTradeLogger
+from config.config import DB_PATH
 
 
 @dataclass
@@ -25,7 +26,7 @@ class BacktestConfig:
     end_date: datetime
     strategy_id: Literal["nifty-options", "oi-expiry"] = "nifty-options"
     symbol: str = "NIFTY50"
-    db_path: str = "db/trading_bot.db"
+    db_path: str = DB_PATH
     step_interval: timedelta = field(default_factory=lambda: timedelta(minutes=1))
     trading_start: dtime = field(default_factory=lambda: dtime(9, 15))
     trading_end: dtime = field(default_factory=lambda: dtime(15, 30))
@@ -581,7 +582,7 @@ class BacktestRunner:
 def run_backtest(
     start_date: datetime,
     end_date: datetime,
-    db_path: str = "db/trading_bot.db",
+    db_path: str = DB_PATH,
     symbol: str = "NIFTY50",
     strategy_id: Literal["nifty-options", "oi-expiry"] = "nifty-options",
     verbose: bool = False,

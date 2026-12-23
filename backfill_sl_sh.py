@@ -10,7 +10,7 @@ import pandas as pd
 from datetime import datetime
 from core.indicators import nifty_skipping_low, nifty_skipping_high, compute_smas_with_high_low
 
-DB_PATH = 'db/trading_bot.db'
+from config.config import DB_PATH
 
 def backfill_sl_sh_for_interval(interval: str, db_path: str = DB_PATH) -> dict:
     """

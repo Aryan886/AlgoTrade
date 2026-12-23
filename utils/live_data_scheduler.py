@@ -3,6 +3,7 @@ import time
 import threading
 from datetime import datetime, timedelta
 from utils.data_fetcher import fetch_and_save_data
+from utils.db_setup import prepare_database
 import logging
 
 # Set up logging
@@ -150,7 +151,9 @@ class LiveDataScheduler:
         if self.is_running:
             logger.warning("Scheduler is already running")
             return
-            
+
+        # Tables and migrations are created here, never by the per-minute writers.
+        prepare_database()
         self.setup_schedule()
         
         # Start scheduler in a separate thread

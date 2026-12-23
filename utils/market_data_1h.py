@@ -7,7 +7,8 @@ from typing import Dict, Iterable, List, Optional
 import pandas as pd
 
 from utils.db_func import DB_PATH, fetch_market_data, store_market_data, store_sma_from_df
-from utils.db_setup import create_market_data_table
+from utils.db_setup import prepare_database
+from utils.db import connect
 
 
 REQUIRED_OHLC_COLUMNS = ["open", "high", "low", "close"]
@@ -77,7 +78,7 @@ def get_market_data_15m_symbols(db_path: str = DB_PATH) -> List[str]:
     if not os.path.exists(db_path):
         raise FileNotFoundError(f"Database not found: {db_path}")
 
-    conn = sqlite3.connect(db_path)
+    conn = connect(db_path)
     try:
         cursor = conn.cursor()
         cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='market_data_15m'")
@@ -108,11 +109,7 @@ def backfill_market_data_1h(
     if not os.path.exists(db_path):
         raise FileNotFoundError(f"Database not found: {db_path}")
 
-    conn = sqlite3.connect(db_path)
-    try:
-        create_market_data_table(conn, "1h")
-    finally:
-        conn.close()
+    prepare_database(db_path)
 
     symbol_list = list(symbols) if symbols is not None else get_market_data_15m_symbols(db_path)
     if not symbol_list:
@@ -133,7 +130,7 @@ def backfill_market_data_1h(
             summary[symbol] = 0
             continue
 
-        conn = sqlite3.connect(db_path)
+        conn = connect(db_path)
         try:
             clear_hourly_rows_for_symbol(conn, symbol)
         finally:

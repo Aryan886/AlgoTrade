@@ -13,6 +13,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from backtesting.runner import BacktestRunner, BacktestConfig
+from config.config import DB_PATH
 
 
 def main():
@@ -25,7 +26,7 @@ def main():
         start_date=datetime(2026, 3, 24, 9, 15),
         end_date=datetime(2026, 3, 24, 15, 30),
         symbol="NIFTY50",
-        db_path="db/trading_bot.db",
+        db_path=DB_PATH,
         verbose=False,
         debug_log_path="logs/verification_test.log",
     )

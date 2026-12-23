@@ -39,5 +39,25 @@ class ResolveDbPathTests(unittest.TestCase):
             self.assertEqual(default, DB_PATH, func.__name__)
 
 
+class DbPathDefinedOnceTests(unittest.TestCase):
+    SKIP_DIRS = {"venv", ".venv", "node_modules", "tests", ".git", ".pytest_cache", ".test_tmp", "__pycache__"}
+
+    def test_only_config_names_the_database_file(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        allowed = os.path.join(root, "config", "config.py")
+        offenders = []
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d not in self.SKIP_DIRS]
+            for filename in filenames:
+                path = os.path.join(dirpath, filename)
+                if not filename.endswith(".py") or path == allowed:
+                    continue
+                with open(path, encoding="utf-8", errors="ignore") as handle:
+                    if "trading_bot.db" in handle.read():
+                        offenders.append(os.path.relpath(path, root))
+
+        self.assertEqual(offenders, [], "use config.config.DB_PATH instead")
+
+
 if __name__ == "__main__":
     unittest.main()

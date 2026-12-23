@@ -20,6 +20,7 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from backtesting.data_provider import HistoricalDataProvider
+from config.config import DB_PATH
 
 
 def _rolling_sma(series: pd.Series, window: int) -> pd.Series:
@@ -288,7 +289,7 @@ def main():
 
     print(f"Loading historical data for {test_date.date()}...")
     data_provider = HistoricalDataProvider(
-        db_path="db/trading_bot.db",
+        db_path=DB_PATH,
         symbol="NIFTY50",
     )
 

@@ -18,7 +18,7 @@ from utils.db_func import (
     rebuild_open_interest_5m_for_day,
     store_open_interest_snapshot,
 )
-from utils.db_setup import create_open_interest_5m_table, create_open_interest_table
+from utils.db_setup import create_open_interest_5m_table, create_open_interest_table, prepare_database
 from utils.open_interest_fetcher import (
     NiftyOpenInterestFetcher,
     build_oi_strike_window,
@@ -124,6 +124,7 @@ class OpenInterestPipelineTests(unittest.TestCase):
     def test_store_and_fetch_open_interest_snapshot_is_duplicate_safe(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             db_path = os.path.join(temp_dir, "oi.db")
+            prepare_database(db_path)
             base_row = {
                 "timestamp": datetime(2026, 4, 12, 9, 16, 0),
                 "symbol": "NIFTY50",
@@ -162,6 +163,7 @@ class OpenInterestPipelineTests(unittest.TestCase):
     def test_open_interest_readers_pair_ce_and_pe_by_timestamp_even_with_mixed_insert_order(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             db_path = os.path.join(temp_dir, "oi_order.db")
+            prepare_database(db_path)
             mixed_rows = [
                 {
                     "timestamp": datetime(2026, 4, 12, 9, 20, 0),
@@ -477,6 +479,7 @@ class OpenInterestPipelineTests(unittest.TestCase):
     def test_rebuild_open_interest_5m_derives_bucket_vwap_and_carry_forward(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             db_path = os.path.join(temp_dir, "oi_5m.db")
+            prepare_database(db_path)
             rows = [
                 {
                     "timestamp": datetime(2026, 4, 12, 9, 16, 0),
@@ -582,6 +585,7 @@ class OpenInterestPipelineTests(unittest.TestCase):
     def test_rebuild_open_interest_5m_resets_volume_baseline_on_day_boundary_and_anomaly(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             db_path = os.path.join(temp_dir, "oi_5m_reset.db")
+            prepare_database(db_path)
             rows = [
                 {
                     "timestamp": datetime(2026, 4, 12, 15, 29, 0),
@@ -693,6 +697,7 @@ class OpenInterestPipelineTests(unittest.TestCase):
     def test_fetch_latest_open_interest_5m_snapshot_and_provider_are_bucket_aligned(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             db_path = os.path.join(temp_dir, "oi_5m_snapshot.db")
+            prepare_database(db_path)
             conn = sqlite3.connect(db_path)
             try:
                 create_open_interest_5m_table(conn)
@@ -771,6 +776,7 @@ class OpenInterestPipelineTests(unittest.TestCase):
     def test_open_interest_5m_readers_pair_ce_and_pe_by_bucket_even_with_mixed_insert_order(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             db_path = os.path.join(temp_dir, "oi_5m_order.db")
+            prepare_database(db_path)
             conn = sqlite3.connect(db_path)
             try:
                 create_open_interest_5m_table(conn)

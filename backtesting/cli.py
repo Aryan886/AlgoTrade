@@ -20,6 +20,7 @@ from pathlib import Path
 import pandas as pd
 
 from backtesting.runner import BacktestRunner, BacktestConfig
+from config.config import DB_PATH
 
 
 def parse_date(date_str: str) -> datetime:
@@ -615,7 +616,7 @@ Examples:
     python -m backtesting.cli --start 2025-11-03 --end 2026-03-15 --output results.xlsx
 
     # Use custom database path
-    python -m backtesting.cli --start 2025-11-03 --end 2026-03-15 --db db/trading_bot.db
+    python -m backtesting.cli --start 2025-11-03 --end 2026-03-15 --db path/to/other.db
         """,
     )
 
@@ -641,8 +642,8 @@ Examples:
     parser.add_argument(
         "--db",
         type=str,
-        default="db/trading_bot.db",
-        help="Path to SQLite database (default: db/trading_bot.db)",
+        default=DB_PATH,
+        help=f"Path to SQLite database (default: {DB_PATH})",
     )
     parser.add_argument(
         "--symbol",
