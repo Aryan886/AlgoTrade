@@ -1,8 +1,9 @@
 import sqlite3
 import pandas as pd
 import os
+from config.config import DB_PATH
 
-def export_all_tables_to_csv(db_path='db/trading_bot.db', export_dir='exports'):
+def export_all_tables_to_csv(db_path=DB_PATH, export_dir='exports'):
     # Create export directory if not exists
     os.makedirs(export_dir, exist_ok=True)
 

@@ -1,6 +1,8 @@
 import sqlite3
 
-db_path = 'db/trading_bot.db'
+from config.config import DB_PATH
+
+db_path = DB_PATH
 conn = sqlite3.connect(db_path)
 cursor = conn.cursor()
 

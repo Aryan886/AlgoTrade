@@ -7,10 +7,12 @@ from utils.nse_scrapper import fetch_option_chain
 from utils.db_func import store_market_data
 from utils.db_func import fetch_market_data
 from utils.data_fetcher import fetch_and_save_data
+from utils.db_setup import prepare_database
 
 
 def main():
     DEBUG_SAVE = True
+    prepare_database()
     """
     This is for testing on old data(csv) 
     #Loading it up(old data)

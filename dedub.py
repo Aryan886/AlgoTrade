@@ -7,7 +7,7 @@ and deletes the older duplicate(s).
 import sqlite3
 from datetime import datetime
 
-DB_PATH = 'db/trading_bot.db'
+from config.config import DB_PATH
 
 
 def dedup_table(interval: str, db_path: str = DB_PATH) -> dict:

@@ -1,5 +1,7 @@
 import sqlite3
-conn = sqlite3.connect('db/trading_bot.db')
+from config.config import DB_PATH
+
+conn = sqlite3.connect(DB_PATH)
 cursor = conn.cursor()
 
 # Check if duplicates are widespread or isolated to a specific time range

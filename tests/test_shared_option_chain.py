@@ -83,12 +83,6 @@ class SharedOptionChainTests(unittest.TestCase):
         self.addCleanup(temp_dir.cleanup)
         self.db_path = os.path.join(temp_dir.name, "test.db")
         create_tables(self.db_path)
-        # The live delta_cache carries two columns create_tables does not add yet.
-        conn = sqlite3.connect(self.db_path)
-        conn.execute("ALTER TABLE delta_cache ADD COLUMN ltp REAL")
-        conn.execute("ALTER TABLE delta_cache ADD COLUMN tradingsymbol TEXT")
-        conn.commit()
-        conn.close()
         self.kite = _FakeKite()
 
         patches = [

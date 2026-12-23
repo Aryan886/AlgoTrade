@@ -7,6 +7,11 @@ import sqlite3
 from pathlib import Path
 
 import pandas as pd
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # run as a script from anywhere
+from config.config import DB_PATH
 
 
 LOG_PATTERN = re.compile(
@@ -143,7 +148,7 @@ def restore_vix_data(db_path: Path, logs_dir: Path, symbol: str, backup_path: Pa
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Restore vix_data rows from automation logs.")
-    parser.add_argument("--db", default="db/trading_bot.db", help="SQLite database path")
+    parser.add_argument("--db", default=DB_PATH, help="SQLite database path")
     parser.add_argument("--logs-dir", default="logs", help="Directory containing automation logs")
     parser.add_argument("--symbol", default="NIFTY50", help="Symbol to restore")
     parser.add_argument(

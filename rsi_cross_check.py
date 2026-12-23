@@ -9,10 +9,11 @@ from typing import Optional
 import pandas as pd
 
 from core.strat_nifty import _simple_rsi
+from config.config import DB_PATH
 
 
 DEFAULT_DB_CANDIDATES = [
-    Path("db/trading_bot.db"),
+    Path(DB_PATH),
 ]
 
 

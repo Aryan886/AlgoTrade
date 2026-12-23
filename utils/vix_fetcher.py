@@ -7,6 +7,7 @@ import pandas as pd
 import math
 from datetime import date, datetime, timedelta
 from config.config import CONFIG, DB_PATH
+from utils.db import connect
 from utils.db_func import (
     store_vix_data_bulk,
     fetch_vix_data,
@@ -625,7 +626,7 @@ def debug_print_iv_values():
 
 # Update store_vix_data to accept new columns
 def store_vix_data(timestamp, symbol, vix_value, vix_ao_value=None, vix_donchian_upper=None, vix_donchian_lower=None, vix_donchian_mid=None, db_path=DB_PATH):
-    conn = sqlite3.connect(db_path)
+    conn = connect(db_path)
     cursor = conn.cursor()
     cursor.execute("""
         INSERT OR REPLACE INTO vix_data (timestamp, symbol, vix_value, vix_ao_value, vix_donchian_upper, vix_donchian_lower, vix_donchian_mid)

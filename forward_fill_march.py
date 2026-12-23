@@ -7,7 +7,7 @@ import sqlite3
 import pandas as pd
 from datetime import datetime
 
-DB_PATH = 'db/trading_bot.db'
+from config.config import DB_PATH
 
 def forward_fill_sl_sh_for_interval(interval: str, db_path: str = DB_PATH) -> dict:
     """

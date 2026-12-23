@@ -1,5 +1,6 @@
 import pandas as pd
 import sqlite3
+from config.config import DB_PATH
 import os
 from datetime import datetime
 from utils.db_func import fetch_market_data, fetch_vix_data
@@ -16,7 +17,7 @@ def simple_data_test():
     print("="*50)
     
     # FIXED: Use the correct path that matches your db_func.py
-    db_path = "db/trading_bot.db"  # This was the issue!
+    db_path = DB_PATH
     
     print(f"Database path: {db_path}")
     print(f"Database exists: {os.path.exists(db_path)}")
@@ -132,7 +133,7 @@ def create_minimal_test_strategy():
     
     try:
         # FIXED: Use correct database path
-        conn = sqlite3.connect("db/trading_bot.db")  # This was "trading_bot.db" before
+        conn = sqlite3.connect(DB_PATH)
         
         # Get data directly
         df_5min = pd.read_sql_query(

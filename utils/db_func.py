@@ -4,6 +4,8 @@ import os
 from typing import Any, Optional, List, Dict
 from datetime import date, datetime, timedelta
 from config.config import CONFIG, DB_PATH
+from utils.db import connect
+from utils.db_setup import create_equity_sma_table, create_equity_table, create_sma_table
 from utils.black_scholes import (
     calculate_delta_for_strike_band,
     get_current_delta
@@ -154,7 +156,7 @@ def inspect_latest_option_snapshot_coverage(
     db_path=DB_PATH,
 ) -> Dict[str, Any]:
     """Inspect the full latest stored option snapshot for required contract coverage."""
-    conn = sqlite3.connect(db_path)
+    conn = connect(db_path)
     cursor = conn.cursor()
     cursor.execute("""
         SELECT MAX(timestamp)
@@ -409,23 +411,6 @@ def fetch_last_non_null_skip_level(
     row = cursor.fetchone()
     return float(row[0]) if row and row[0] is not None else None
 
-def ensure_market_data_unique_index(conn: sqlite3.Connection, interval: str) -> None:
-    safe_interval = re.sub(r'[^0-9a-zA-Z]+', '_', str(interval))
-    table_name = f"market_data_{safe_interval}"
-    index_name = f"ux_market_data_{safe_interval}_symbol_timestamp"
-
-    try:
-        conn.execute(f"""
-            CREATE UNIQUE INDEX IF NOT EXISTS {index_name}
-            ON {table_name} (symbol, timestamp);
-        """)
-    except sqlite3.IntegrityError as exc:
-        raise sqlite3.IntegrityError(
-            f"Cannot enforce unique candle storage on {table_name}. "
-            "Remove existing duplicate rows before writing new live data."
-        ) from exc
-
-
 def _write_from_string(write_from) -> Optional[str]:
     """Stored-timestamp form of a 'write rows from here on' cutoff."""
     if write_from is None:
@@ -449,7 +434,7 @@ def store_market_data(df, symbol: str = 'NIFTY50', interval: str = '5m', vix_val
     write_from_str = _write_from_string(write_from)
     table_name = f"market_data_{interval}"
     ensure_db_dir(db_path)
-    conn = sqlite3.connect(db_path, timeout=20)
+    conn = connect(db_path)
 
     try:
         cursor = conn.cursor()
@@ -632,8 +617,6 @@ def store_market_data(df, symbol: str = 'NIFTY50', interval: str = '5m', vix_val
             print(f"No market data rows to store in {table_name}.")
             return 0
 
-        ensure_market_data_unique_index(conn, interval)
-
         cursor.executemany(f"""
             INSERT INTO {table_name} (
                 timestamp, symbol, open, high, low, close,
@@ -665,7 +648,7 @@ def fetch_market_data(symbol: str = 'NIFTY50', start=None, end=None, interval=No
     Default limit of 200 prevents memory issues with large datasets.
     Set limit=None to fetch all data (use with caution).
     """
-    conn = sqlite3.connect(db_path)
+    conn = connect(db_path)
     print(f"[DEBUG] fetch_market_data called with symbol={symbol}, limit={limit}")
     
     # Determine which table to query based on interval
@@ -711,7 +694,7 @@ def fetch_market_data(symbol: str = 'NIFTY50', start=None, end=None, interval=No
 #Stores VIX data into the vix_data table.
 def store_vix_data(timestamp, symbol, vix_value, db_path=DB_PATH):
     ensure_db_dir(db_path)
-    conn = sqlite3.connect(db_path)
+    conn = connect(db_path)
     cursor = conn.cursor()
 
     cursor.execute("""
@@ -732,7 +715,7 @@ def store_vix_data_bulk(df, symbol: str, db_path=DB_PATH):
         db_path: Database path
     """
     ensure_db_dir(db_path)
-    conn = sqlite3.connect(db_path)
+    conn = connect(db_path)
     cursor = conn.cursor()
 
     for ts, row in df.iterrows():
@@ -765,7 +748,7 @@ def fetch_vix_data(symbol: str = 'NIFTY50', start=None, end=None, db_path=DB_PAT
     Returns:
         DataFrame with VIX data
     """
-    conn = sqlite3.connect(db_path)
+    conn = connect(db_path)
     query = "SELECT * FROM vix_data WHERE 1=1"
     params = []
 
@@ -843,18 +826,6 @@ def _first_non_none(*values):
     return None
 
 
-def _ensure_open_interest_schema(conn: sqlite3.Connection) -> None:
-    from utils.db_setup import create_open_interest_table
-
-    create_open_interest_table(conn)
-
-
-def _ensure_open_interest_5m_schema(conn: sqlite3.Connection) -> None:
-    from utils.db_setup import create_open_interest_5m_table
-
-    create_open_interest_5m_table(conn)
-
-
 def _floor_to_5m_bucket(timestamp_value: Any) -> Optional[pd.Timestamp]:
     timestamp = pd.Timestamp(timestamp_value) if timestamp_value is not None else None
     if timestamp is None or pd.isna(timestamp):
@@ -878,10 +849,8 @@ def rebuild_open_interest_5m_for_day(
     day_start = datetime.combine(trading_day, datetime.min.time())
     day_end = day_start + timedelta(days=1)
 
-    conn = sqlite3.connect(db_path, timeout=20)
+    conn = connect(db_path)
     try:
-        _ensure_open_interest_schema(conn)
-        _ensure_open_interest_5m_schema(conn)
         raw_df = pd.read_sql_query(
             """
             SELECT *
@@ -1081,9 +1050,8 @@ def store_open_interest_snapshot(rows: List[Dict[str, Any]], db_path=DB_PATH) ->
         return 0
 
     ensure_db_dir(db_path)
-    conn = sqlite3.connect(db_path, timeout=20)
+    conn = connect(db_path)
     try:
-        _ensure_open_interest_schema(conn)
         cursor = conn.cursor()
         prepared_rows = []
 
@@ -1157,10 +1125,9 @@ def fetch_latest_open_interest_snapshot(
     db_path=DB_PATH,
 ) -> List[Dict[str, Any]]:
     """Return all OI rows for the latest snapshot at or before current_time."""
-    conn = sqlite3.connect(db_path)
+    conn = connect(db_path)
     conn.row_factory = sqlite3.Row
     try:
-        _ensure_open_interest_schema(conn)
         cursor = conn.cursor()
         try:
             if current_time is None:
@@ -1197,9 +1164,8 @@ def fetch_open_interest_data(
     db_path=DB_PATH,
 ) -> pd.DataFrame:
     """Fetch persisted option open-interest rows as a timestamp-indexed DataFrame."""
-    conn = sqlite3.connect(db_path)
+    conn = connect(db_path)
     try:
-        _ensure_open_interest_schema(conn)
         query = "SELECT * FROM option_open_interest WHERE symbol = ?"
         params = [symbol]
 
@@ -1231,10 +1197,9 @@ def fetch_latest_open_interest_5m_snapshot(
     db_path=DB_PATH,
 ) -> List[Dict[str, Any]]:
     """Return all derived 5-minute OI rows for the latest bucket at or before current_time."""
-    conn = sqlite3.connect(db_path)
+    conn = connect(db_path)
     conn.row_factory = sqlite3.Row
     try:
-        _ensure_open_interest_5m_schema(conn)
         cursor = conn.cursor()
         if current_time is None:
             cursor.execute(
@@ -1272,9 +1237,8 @@ def fetch_open_interest_5m_data(
     db_path=DB_PATH,
 ) -> pd.DataFrame:
     """Fetch derived 5-minute OI/VWAP rows as a timestamp-indexed DataFrame."""
-    conn = sqlite3.connect(db_path)
+    conn = connect(db_path)
     try:
-        _ensure_open_interest_5m_schema(conn)
         query = "SELECT * FROM option_open_interest_5m WHERE symbol = ?"
         params = [symbol]
 
@@ -1302,7 +1266,7 @@ def fetch_open_interest_5m_data(
 #Logs trading signals with reasons and confidence scores.
 def store_signal(timestamp, symbol, signal, reason=None, confidence_score=None, db_path=DB_PATH):
     ensure_db_dir(db_path)
-    conn = sqlite3.connect(db_path)
+    conn = connect(db_path)
     cursor = conn.cursor()
 
     # Convert timestamp to string if it's a datetime or pandas Timestamp
@@ -1322,7 +1286,7 @@ def store_signal(timestamp, symbol, signal, reason=None, confidence_score=None, 
 #Logs actual trade execution info.
 def store_trade(timestamp, symbol, action, price, qty, status='pending', db_path=DB_PATH):  
     ensure_db_dir(db_path)
-    conn = sqlite3.connect(db_path)
+    conn = connect(db_path)
     cursor = conn.cursor()
 
     cursor.execute("""
@@ -1363,7 +1327,7 @@ def store_high_accuracy_options_data(
     Appends near-expiry option-chain snapshots for historical use.
     """
     ensure_db_dir(db_path)
-    conn = sqlite3.connect(db_path)
+    conn = connect(db_path)
     cursor = conn.cursor()
     timestamp_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     max_expiry_date = date.today() + timedelta(days=14)
@@ -1431,7 +1395,7 @@ def fetch_cached_options_data(symbol: str = 'NIFTY50', db_path=DB_PATH) -> List[
     """
     Fetch cached options data for delta calculations.
     """
-    conn = sqlite3.connect(db_path)
+    conn = connect(db_path)
     cursor = conn.cursor()
     cursor.execute("""
         SELECT * FROM option_data 
@@ -1450,7 +1414,7 @@ def fetch_latest_option_snapshot(symbol: str = 'NIFTY50', db_path=DB_PATH) -> Li
     Unlike fetch_cached_options_data(), this returns all rows for the most
     recent timestamp rather than a capped tail of records.
     """
-    conn = sqlite3.connect(db_path)
+    conn = connect(db_path)
     cursor = conn.cursor()
 
     cursor.execute("""
@@ -1543,7 +1507,7 @@ def calculate_and_store_high_accuracy_delta(
 
         newest_age = None
         if cached_options:
-            conn = sqlite3.connect(db_path)
+            conn = connect(db_path)
             cursor = conn.cursor()
             cursor.execute("SELECT timestamp FROM option_data WHERE symbol = ? ORDER BY timestamp DESC LIMIT 1", (symbol,))
             newest = cursor.fetchone()
@@ -1699,7 +1663,7 @@ def calculate_and_store_high_accuracy_delta(
         
         # Store delta results in delta_cache table if logging enabled
         if ENABLE_DELTA_LOGGING:
-            conn = sqlite3.connect(db_path)
+            conn = connect(db_path)
             cursor = conn.cursor()
             timestamp_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             cursor.execute("SELECT MAX(timestamp) FROM delta_cache WHERE symbol = ?", (symbol,))
@@ -1850,7 +1814,7 @@ def print_latest_market_data_timestamps(db_path=DB_PATH):
     import sqlite3
     for interval in ["5m", "15m", "1h"]:
         table_name = f"market_data_{interval}"
-        conn = sqlite3.connect(db_path)
+        conn = connect(db_path)
         cursor = conn.cursor()
         try:
             cursor.execute(f"SELECT MAX(timestamp) FROM {table_name}")
@@ -1868,7 +1832,7 @@ def fetch_latest_delta_snapshot(
     refresh_if_missing: bool = False,
 ) -> Dict[str, Any]:
     """Fetch the latest delta snapshot with timestamp and required-contract coverage."""
-    conn = sqlite3.connect(db_path)
+    conn = connect(db_path)
     cursor = conn.cursor()
 
     # Find the most recent timestamp in the delta_cache
@@ -1974,7 +1938,7 @@ def fetch_latest_option_price(
     The lookup prefers an exact tradingsymbol match and falls back to the
     option contract identifiers when needed.
     """
-    conn = sqlite3.connect(db_path)
+    conn = connect(db_path)
     cursor = conn.cursor()
 
     try:
@@ -2242,43 +2206,6 @@ def sma_table_name(interval : str) -> str:
     safe_interval = re.sub(r'[^0-9a-zA-Z]+', '_', str(interval))
     return f"market_sma_{safe_interval}"
 
-def create_sma_table(conn: sqlite3.Connection, interval : str):
-    safe_interval = re.sub(r'[^0-9a-zA-Z]+', '_', str(interval))
-    tbl = f"market_sma_{safe_interval}"
-
-    conn.execute(f"""
-        CREATE TABLE IF NOT EXISTS {tbl}(
-            timestamp TEXT NOT NULL,
-            symbol TEXT NOT NULL,
-            sma_5 REAL,
-            sma_5_high REAL,
-            sma_5_low REAL,
-            sma_20 REAL,
-            sma_50 REAL,
-            sma_200 REAL,
-            PRIMARY KEY (timestamp, symbol)
-        );      
-    """)
-
-    # Backfill columns for older tables created before sma_5_high/sma_5_low existed.
-    cursor = conn.cursor()
-    cursor.execute(f"PRAGMA table_info({tbl})")
-    columns = [col[1] for col in cursor.fetchall()]
-
-    required_columns = {
-        'sma_20': 'REAL',
-        'sma_50': 'REAL',
-        'sma_200': 'REAL',
-        'sma_5_high': 'REAL',
-        'sma_5_low': 'REAL',
-    }
-
-    for column_name, column_type in required_columns.items():
-        if column_name not in columns:
-            conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {column_name} {column_type}")
-
-    conn.commit()
-    
 def store_sma_from_df(df: pd.DateOffset, symbol : str, interval: str, db_path= DB_PATH, write_from=None):
     """
     Compute SMA with high/low tracking on df and store into market_sma_<interval>.
@@ -2311,9 +2238,8 @@ def store_sma_from_df(df: pd.DateOffset, symbol : str, interval: str, db_path= D
             safe(row.get('sma_200')),
         ))
 
-    conn = sqlite3.connect(db_path, timeout=20)
+    conn = connect(db_path)
     try:
-        create_sma_table(conn, interval)
         tbl = sma_table_name(interval)
         cur = conn.cursor()
         #Insert or Replace so same code wont create duplicate
@@ -2325,47 +2251,6 @@ def store_sma_from_df(df: pd.DateOffset, symbol : str, interval: str, db_path= D
         conn.commit()
     finally:
         conn.close()
-
-def create_equity_table(conn: sqlite3.Connection, interval: str) -> None:
-    """Create an equity_data_<interval> table if it doesn't exist."""
-    tbl = f"equity_data_{interval}"
-    conn.execute(f"""
-        CREATE TABLE IF NOT EXISTS {tbl} (
-            timestamp TEXT NOT NULL,
-            symbol TEXT NOT NULL,
-            open REAL,
-            high REAL,
-            low REAL,
-            close REAL,
-            volume REAL,
-            vwap REAL,
-            ao_value REAL,
-            ao_color INTEGER,
-            donchian_upper REAL,
-            donchian_lower REAL,
-            donchian_mid REAL,
-            PRIMARY KEY (timestamp, symbol)
-        );
-""")
-    conn.commit()
-
-def create_equity_sma_table(conn: sqlite3.Connection, interval: str) -> None:
-    """Create an equity_sma_<interval> table if it doesn't exist."""
-    tbl = f"equity_sma_{interval}"
-    conn.execute(f"""
-        CREATE TABLE IF NOT EXISTS {tbl} (
-            timestamp TEXT NOT NULL,
-            symbol TEXT NOT NULL,
-            sma_5 REAL,
-            sma_20 REAL,
-            sma_5_high REAL,
-            sma_5_low REAL,
-            sma_20_high REAL,
-            sma_20_low REAL,
-            PRIMARY KEY (timestamp, symbol)
-        );
-""")
-    conn.commit()
 
 def store_equity_data(
     df: pd.DataFrame,
@@ -2382,7 +2267,7 @@ def store_equity_data(
     - Returns: number of rows inserted/updated.
     """
     ensure_db_dir(db_path)
-    conn = sqlite3.connect(db_path, timeout=20)
+    conn = connect(db_path)
     cur = conn.cursor()
 
     try:
@@ -2408,7 +2293,6 @@ def store_equity_data(
         if 'ao_value' in df.columns:
             df = add_ao_color(df)
         # Ensure table exists
-        create_equity_table(conn, interval)
         tbl = f"equity_data_{interval}"
 
         insert_sql = f"""
@@ -2461,7 +2345,7 @@ def store_equity_sma_from_df(df: pd.DataFrame, symbol: str, interval: str, db_pa
         Number of rows inserted/updated
     """
     ensure_db_dir(db_path)
-    conn = sqlite3.connect(db_path, timeout=20)
+    conn = connect(db_path)
     
     try:
         # Import the new SMA function
@@ -2489,8 +2373,6 @@ def store_equity_sma_from_df(df: pd.DataFrame, symbol: str, interval: str, db_pa
                 safe(row.get('sma_20_low'))
             ))
         
-        # Ensure table exists and insert data
-        create_equity_sma_table(conn, interval)
         tbl = f"equity_sma_{interval}"
         cur = conn.cursor()
         
@@ -2526,7 +2408,7 @@ def fetch_equity_sma_data(
     Returns:
         DataFrame indexed by timestamp with SMA and high/low data.
     """
-    conn = sqlite3.connect(db_path)
+    conn = connect(db_path)
     tbl = f"equity_sma_{interval}"
     query = f"SELECT * FROM {tbl} WHERE symbol = ?"
     params = [symbol]
@@ -2558,7 +2440,7 @@ def migrate_add_sma_high_low(db_path=DB_PATH):
     ALTER existing market_sma_<interval> tables to add sma_5_high and sma_5_low columns.
     Safely handles cases where columns already exist.
     """
-    conn = sqlite3.connect(db_path)
+    conn = connect(db_path)
     cursor = conn.cursor()
     
     for interval in ['1m', '5m', '15m', '1h']:
@@ -2591,7 +2473,7 @@ def migrate_add_sma_high_low(db_path=DB_PATH):
     print("[MIGRATION] SMA high/low migration completed.")
 
 def migrate_create_sma_tables(db_path=DB_PATH):
-    conn = sqlite3.connect(db_path)
+    conn = connect(db_path)
     try:
         for interval in ["5m", "15m", "1h"]:
             create_sma_table(conn, interval)
@@ -2601,7 +2483,7 @@ def migrate_create_sma_tables(db_path=DB_PATH):
 
 def migrate_create_equity_tables(db_path=DB_PATH):
     """Ensure equity_data_1m/5m/15m and equity_sma_1m/5m/15m tables exist."""
-    conn = sqlite3.connect(db_path)
+    conn = connect(db_path)
     try:
         for interval in ["1m", "5m", "15m"]:
             create_equity_table(conn, interval)
@@ -2628,7 +2510,7 @@ def fetch_equity_data(
     - limit: max rows to fetch (default 200, None for no limit).
     - Returns: DataFrame indexed by timestamp.
     """
-    conn = sqlite3.connect(db_path)
+    conn = connect(db_path)
     tbl = f"equity_data_{interval}"
     query = f"SELECT * FROM {tbl} WHERE symbol = ?"
     params = [symbol]
