@@ -1,6 +1,7 @@
 #calculation of req stuff for strategies
 import math
 from typing import Optional
+import numpy as np
 import pandas as pd
 from database.load_data import load_latest_data
 from utils.iv import ProductionIVCalculator
@@ -709,6 +710,29 @@ def _resolve_initial_skip_level(
     return None
 
 
+
+def _hold_last_trigger(
+    trigger: pd.Series,
+    level: pd.Series,
+    seed: Optional[float],
+) -> pd.Series:
+    """Take level on bars where trigger is true, otherwise hold the previous
+    bar's value; before the first trigger, use seed.
+
+    A triggered level that is missing stays missing until the next trigger,
+    which a plain forward fill would not do.
+    """
+    positions = np.where(trigger.to_numpy(dtype=bool), np.arange(len(trigger)), -1)
+    last_trigger = np.maximum.accumulate(positions) if len(positions) else positions
+    seed_value = np.nan if seed is None else seed
+    values = np.where(
+        last_trigger >= 0,
+        level.to_numpy(dtype='float64')[np.maximum(last_trigger, 0)],
+        seed_value,
+    )
+    return pd.Series(values, index=trigger.index, dtype='float64')
+
+
 def nifty_skipping_low(
     df: pd.DataFrame,
     filter_pct: float = 0.0005,
@@ -741,17 +765,10 @@ def nifty_skipping_low(
     if 'sma_5_high' not in df.columns:
         df['sma_5_high'] = df['high'].rolling(window=5, min_periods=1).mean()
 
-    last_sl = _resolve_initial_skip_level(df, initial_sl, 'SL', 'sl')
-    sl_values = []
-    for i in range(len(df)):
-        if df['close'].iloc[i] > df['sma_5_high'].iloc[i]:
-            start_idx = max(0, i - 6)
-            rolling_low = df['low'].iloc[start_idx:i+1].min()
-            last_sl = float(rolling_low * (1 - filter_pct))
-
-        sl_values.append(last_sl)
-
-    df['SL'] = pd.Series(sl_values, index=df.index, dtype='float64')
+    seed_sl = _resolve_initial_skip_level(df, initial_sl, 'SL', 'sl')
+    trigger = df['close'] > df['sma_5_high']
+    level = df['low'].rolling(window=7, min_periods=1).min() * (1 - filter_pct)
+    df['SL'] = _hold_last_trigger(trigger, level, seed_sl)
 
     return df
 
@@ -787,16 +804,9 @@ def nifty_skipping_high(
     if 'sma_5_low' not in df.columns:
         df['sma_5_low'] = df['low'].rolling(window=5, min_periods=1).mean()
 
-    last_sh = _resolve_initial_skip_level(df, initial_sh, 'SH', 'sh')
-    sh_values = []
-    for i in range(len(df)):
-        if df['close'].iloc[i] < df['sma_5_low'].iloc[i]:
-            start_idx = max(0, i - 6)
-            rolling_high = df['high'].iloc[start_idx:i+1].max()
-            last_sh = float(rolling_high * (1 + filter_pct))
-
-        sh_values.append(last_sh)
-
-    df['SH'] = pd.Series(sh_values, index=df.index, dtype='float64')
+    seed_sh = _resolve_initial_skip_level(df, initial_sh, 'SH', 'sh')
+    trigger = df['close'] < df['sma_5_low']
+    level = df['high'].rolling(window=7, min_periods=1).max() * (1 + filter_pct)
+    df['SH'] = _hold_last_trigger(trigger, level, seed_sh)
 
     return df

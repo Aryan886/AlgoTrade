@@ -1,4 +1,5 @@
 import sqlite3
+import numpy as np
 import pandas as pd
 import os
 from typing import Any, Optional, List, Dict
@@ -420,6 +421,60 @@ def _write_from_string(write_from) -> Optional[str]:
     return str(write_from)
 
 
+_TS_FORMAT = "%Y-%m-%d %H:%M:%S"
+
+
+def _timestamp_strings(values) -> List[str]:
+    """Stored form of each timestamp: strftime where it has one, else str."""
+    values = pd.Series(values)
+    if pd.api.types.is_datetime64_any_dtype(values):
+        return values.dt.strftime(_TS_FORMAT).tolist()
+    return [v.strftime(_TS_FORMAT) if hasattr(v, 'strftime') else str(v) for v in values]
+
+
+def _floats_or_none(values) -> List[Optional[float]]:
+    """Column as floats, with missing values as None for SQLite."""
+    values = pd.to_numeric(pd.Series(values), errors='coerce').astype('float64')
+    return [None if pd.isna(v) else v for v in values.tolist()]
+
+
+def _column_floats(df: pd.DataFrame, column_name: str) -> List[Optional[float]]:
+    """Floats for column_name matched case-insensitively.
+
+    Columns are tried with the exact name first, then the other spellings in
+    frame order; each row takes the first non-missing value. A value that is
+    present but not numeric gives None for that row. A name that appears more
+    than once in the frame is ambiguous and gives None throughout.
+    """
+    candidates = [column_name] if column_name in df.columns else []
+    lower_name = str(column_name).lower()
+    candidates += [c for c in df.columns if c not in candidates and str(c).lower() == lower_name]
+
+    if any(isinstance(df[c], pd.DataFrame) for c in candidates):
+        return [None] * len(df)
+
+    result = pd.Series(np.nan, index=df.index, dtype='float64')
+    decided = pd.Series(False, index=df.index)
+    for col in candidates:
+        raw = df[col]
+        take = ~decided & raw.notna()
+        result[take] = pd.to_numeric(raw[take], errors='coerce')
+        decided |= take
+    return _floats_or_none(result)
+
+
+def _rows_from_columns(df: pd.DataFrame, symbol: str, columns: List[str]) -> List[tuple]:
+    """(timestamp, symbol, *floats) per row, timestamps from the index.
+
+    A column the frame lacks is stored as None.
+    """
+    values = [
+        _floats_or_none(df[c]) if c in df.columns else [None] * len(df)
+        for c in columns
+    ]
+    return list(zip(_timestamp_strings(df.index), [symbol] * len(df), *values))
+
+
 def store_market_data(df, symbol: str = 'NIFTY50', interval: str = '5m', vix_value: Optional[float] = None, db_path=DB_PATH, write_from=None):
 #Stores OHLCV + AO + Donchian channel data into the market_data table.
     """
@@ -564,54 +619,19 @@ def store_market_data(df, symbol: str = 'NIFTY50', interval: str = '5m', vix_val
         if missing_cols:
             print(f"[WARN] DataFrame is missing columns: {missing_cols}")
 
-        # Case-insensitive safe_get_value
-        def safe_get_value(row, column_name):
-            try:
-                candidates = []
-                if column_name in row.index:
-                    candidates.append(column_name)
-
-                lower_name = str(column_name).lower()
-                for col in row.index:
-                    if col not in candidates and str(col).lower() == lower_name:
-                        candidates.append(col)
-
-                for col in candidates:
-                    value = row[col]
-                    if pd.notna(value):
-                        return float(value)
-
-                return None
-            except Exception:
-                return None
-
-        rows = []
-        for idx, row in df.iterrows():
-            # Get timestamp from row (it's now a column, not index)
-            timestamp_val = row.get('timestamp', idx)
-
-            if hasattr(timestamp_val, 'strftime'):
-                timestamp_str = timestamp_val.strftime("%Y-%m-%d %H:%M:%S")
-            else:
-                timestamp_str = str(timestamp_val)
-
-            if write_from_str is not None and timestamp_str < write_from_str:
-                continue
-
-            rows.append((
-                timestamp_str,
-                symbol,
-                safe_get_value(row, 'open'),
-                safe_get_value(row, 'high'),
-                safe_get_value(row, 'low'),
-                safe_get_value(row, 'close'),
-                safe_get_value(row, 'ao_value'),
-                safe_get_value(row, 'donchian_upper'),
-                safe_get_value(row, 'donchian_lower'),
-                safe_get_value(row, 'donchian_mid'),
-                safe_get_value(row, 'SL'),
-                safe_get_value(row, 'SH')
-            ))
+        timestamps = df['timestamp'] if 'timestamp' in df.columns else df.index
+        columns = [
+            _timestamp_strings(timestamps),
+            [symbol] * len(df),
+            *(_column_floats(df, name) for name in (
+                'open', 'high', 'low', 'close', 'ao_value',
+                'donchian_upper', 'donchian_lower', 'donchian_mid', 'SL', 'SH',
+            )),
+        ]
+        rows = [
+            row for row in zip(*columns)
+            if write_from_str is None or row[0] >= write_from_str
+        ]
 
         if not rows:
             print(f"No market data rows to store in {table_name}.")
@@ -716,23 +736,24 @@ def store_vix_data_bulk(df, symbol: str, db_path=DB_PATH):
     """
     ensure_db_dir(db_path)
     conn = connect(db_path)
-    cursor = conn.cursor()
 
-    for ts, row in df.iterrows():
-        # Convert timestamp to string
-        timestamp_str = ts.strftime("%Y-%m-%d %H:%M:%S") if hasattr(ts, 'strftime') else str(ts)
-        
-        # Get VIX value
-        vix_value = row.get('vix_value', row.get('vix', None))
-        
-        if vix_value is not None and pd.notna(vix_value):
-            cursor.execute("""
-                INSERT INTO vix_data (timestamp, symbol, vix_value)
-                VALUES (?, ?, ?)
-            """, (timestamp_str, symbol, float(vix_value)))
+    # 'vix_value' wins whenever the column exists, even where it is missing.
+    vix_column = next((c for c in ('vix_value', 'vix') if c in df.columns), None)
+    vix_values = _floats_or_none(df[vix_column]) if vix_column else [None] * len(df)
+    rows = [
+        (ts, symbol, vix)
+        for ts, vix in zip(_timestamp_strings(df.index), vix_values)
+        if vix is not None
+    ]
 
-    conn.commit()
-    conn.close()
+    try:
+        conn.executemany("""
+            INSERT INTO vix_data (timestamp, symbol, vix_value)
+            VALUES (?, ?, ?)
+        """, rows)
+        conn.commit()
+    finally:
+        conn.close()
     print(f"Stored {len(df)} VIX data points for {symbol} successfully!!!")
 
 def fetch_vix_data(symbol: str = 'NIFTY50', start=None, end=None, db_path=DB_PATH):
@@ -2434,22 +2455,12 @@ def store_sma_from_df(df: pd.DateOffset, symbol : str, interval: str, db_path= D
     df_smas = compute_smas_with_high_low(df)
     write_from_str = _write_from_string(write_from)
 
-    #prepare rows for insertoin
-    rows = []
-    for ts, row in df_smas.iterrows():
-        ts_str = ts.strftime("%Y-%m-%d %H:%M:%S") if hasattr(ts, "strftime") else str(ts)
-        if write_from_str is not None and ts_str < write_from_str:
-            continue
-        def safe(x): return float(x) if pd.notna(x) else None
-        rows.append((
-            ts_str, symbol,
-            safe(row.get('sma_5')),
-            safe(row.get('sma_5_high')),
-            safe(row.get('sma_5_low')),
-            safe(row.get('sma_20')),
-            safe(row.get('sma_50')),
-            safe(row.get('sma_200')),
-        ))
+    rows = [
+        row for row in _rows_from_columns(
+            df_smas, symbol, ['sma_5', 'sma_5_high', 'sma_5_low', 'sma_20', 'sma_50', 'sma_200']
+        )
+        if write_from_str is None or row[0] >= write_from_str
+    ]
 
     conn = connect(db_path)
     try:
@@ -2514,28 +2525,10 @@ def store_equity_data(
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
 
-        rows = []
-        for ts, row in df.iterrows():
-            ts_str = ts.strftime("%Y-%m-%d %H:%M:%S") if hasattr(ts, 'strftime') else str(ts)
-
-            def safe(x):
-                return float(x) if pd.notna(x) else None
-
-            rows.append((
-                ts_str,
-                symbol,
-                safe(row.get('open')),
-                safe(row.get('high')),
-                safe(row.get('low')),
-                safe(row.get('close')),
-                safe(row.get('volume')),
-                safe(row.get('vwap')), 
-                safe(row.get('ao_value')),
-                safe(row.get('ao_color')),
-                safe(row.get('donchian_upper')),
-                safe(row.get('donchian_lower')),
-                safe(row.get('donchian_mid')),
-            ))
+        rows = _rows_from_columns(df, symbol, [
+            'open', 'high', 'low', 'close', 'volume', 'vwap', 'ao_value', 'ao_color',
+            'donchian_upper', 'donchian_lower', 'donchian_mid',
+        ])
 
         cur.executemany(insert_sql, rows)
         conn.commit()
@@ -2567,24 +2560,9 @@ def store_equity_sma_from_df(df: pd.DataFrame, symbol: str, interval: str, db_pa
         # Compute SMAs with high/low tracking
         df_smas = compute_smas_with_high_low(df)
         
-        # Prepare rows for insertion
-        rows = []
-        for ts, row in df_smas.iterrows():
-            ts_str = ts.strftime("%Y-%m-%d %H:%M:%S") if hasattr(ts, 'strftime') else str(ts)
-            
-            def safe(x):
-                return float(x) if pd.notna(x) else None
-            
-            rows.append((
-                ts_str,
-                symbol,
-                safe(row.get('sma_5')),
-                safe(row.get('sma_20')),
-                safe(row.get('sma_5_high')),
-                safe(row.get('sma_5_low')),
-                safe(row.get('sma_20_high')),
-                safe(row.get('sma_20_low'))
-            ))
+        rows = _rows_from_columns(df_smas, symbol, [
+            'sma_5', 'sma_20', 'sma_5_high', 'sma_5_low', 'sma_20_high', 'sma_20_low',
+        ])
         
         tbl = f"equity_sma_{interval}"
         cur = conn.cursor()
