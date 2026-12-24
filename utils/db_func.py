@@ -1023,24 +1023,237 @@ def rebuild_open_interest_5m_for_day(
         conn.close()
 
 
+_OI_5M_UPSERT_SQL = """
+    INSERT INTO option_open_interest_5m (
+        timestamp, symbol, exchange, tradingsymbol, instrument_token,
+        expiry_date, strike_price, option_type, spot_price, last_price,
+        open_interest, oi_day_high, oi_day_low, vwap, bucket_volume,
+        is_carry_forward, source_start_timestamp, source_end_timestamp,
+        source_snapshot_count, last_trade_time
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(timestamp, symbol, tradingsymbol) DO UPDATE SET
+        exchange = excluded.exchange,
+        instrument_token = excluded.instrument_token,
+        expiry_date = excluded.expiry_date,
+        strike_price = excluded.strike_price,
+        option_type = excluded.option_type,
+        spot_price = excluded.spot_price,
+        last_price = excluded.last_price,
+        open_interest = excluded.open_interest,
+        oi_day_high = excluded.oi_day_high,
+        oi_day_low = excluded.oi_day_low,
+        vwap = excluded.vwap,
+        bucket_volume = excluded.bucket_volume,
+        is_carry_forward = excluded.is_carry_forward,
+        source_start_timestamp = excluded.source_start_timestamp,
+        source_end_timestamp = excluded.source_end_timestamp,
+        source_snapshot_count = excluded.source_snapshot_count,
+        last_trade_time = excluded.last_trade_time;
+"""
+
+_BUCKET_WIDTH = timedelta(minutes=5)
+
+
+def _oi_5m_row_tuple(
+    bucket_ts,
+    template: Dict[str, Any],
+    symbol: str,
+    vwap,
+    bucket_volume: int,
+    is_carry_forward: int,
+    source_start_timestamp,
+    source_end_timestamp,
+    source_snapshot_count,
+) -> tuple:
+    return (
+        _safe_db_timestamp(bucket_ts),
+        str(template.get("symbol") or symbol),
+        str(template.get("exchange") or "NFO"),
+        str(template.get("tradingsymbol") or ""),
+        _safe_int(template.get("instrument_token")),
+        _safe_db_date(template.get("expiry_date")),
+        _safe_float(template.get("strike_price")),
+        str(template.get("option_type") or "").upper(),
+        _safe_float(template.get("spot_price")),
+        _safe_float(template.get("last_price")),
+        _safe_int(template.get("open_interest")),
+        _safe_int(template.get("oi_day_high")),
+        _safe_int(template.get("oi_day_low")),
+        _safe_float(vwap),
+        int(bucket_volume),
+        int(is_carry_forward),
+        _safe_db_timestamp(source_start_timestamp),
+        _safe_db_timestamp(source_end_timestamp),
+        _safe_int(source_snapshot_count),
+        _safe_db_timestamp(template.get("last_trade_time")),
+    )
+
+
+def _fetch_one_dict(conn: sqlite3.Connection, query: str, params: tuple) -> Optional[Dict[str, Any]]:
+    cursor = conn.execute(query, params)
+    row = cursor.fetchone()
+    if row is None:
+        return None
+    return dict(zip([column[0] for column in cursor.description], row))
+
+
+def _incremental_oi_5m_rows(
+    conn: sqlite3.Connection,
+    symbol: str,
+    tradingsymbol: str,
+    bucket_ts: pd.Timestamp,
+) -> Optional[List[tuple]]:
+    """Derive one contract's 5-minute bucket (plus any gap buckets before it).
+
+    Carries volume and VWAP state forward from the stored raw and derived rows
+    instead of replaying the day. Returns None when the stored derived rows do
+    not cover every earlier raw snapshot, so the caller can fall back to the
+    full-day rebuild.
+    """
+    day_start = _safe_db_timestamp(bucket_ts.normalize())
+    bucket_start = _safe_db_timestamp(bucket_ts)
+    bucket_end = _safe_db_timestamp(bucket_ts + _BUCKET_WIDTH)
+    contract_params = (symbol, tradingsymbol, day_start, bucket_start)
+
+    previous_derived = _fetch_one_dict(
+        conn,
+        """
+        SELECT * FROM option_open_interest_5m
+        WHERE symbol = ? AND tradingsymbol = ? AND timestamp >= ? AND timestamp < ?
+        ORDER BY timestamp DESC LIMIT 1
+        """,
+        contract_params,
+    )
+    previous_raw = _fetch_one_dict(
+        conn,
+        """
+        SELECT timestamp FROM option_open_interest
+        WHERE symbol = ? AND tradingsymbol = ? AND timestamp >= ? AND timestamp < ?
+        ORDER BY timestamp DESC LIMIT 1
+        """,
+        contract_params,
+    )
+    if previous_raw is not None:
+        covering = conn.execute(
+            """
+            SELECT source_end_timestamp FROM option_open_interest_5m
+            WHERE symbol = ? AND tradingsymbol = ? AND timestamp = ?
+            """,
+            (symbol, tradingsymbol, _safe_db_timestamp(_floor_to_5m_bucket(previous_raw["timestamp"]))),
+        ).fetchone()
+        if covering is None or covering[0] != previous_raw["timestamp"]:
+            return None
+
+    previous_volume_row = conn.execute(
+        """
+        SELECT volume FROM option_open_interest
+        WHERE symbol = ? AND tradingsymbol = ? AND timestamp >= ? AND timestamp < ?
+              AND volume IS NOT NULL
+        ORDER BY timestamp DESC LIMIT 1
+        """,
+        contract_params,
+    ).fetchone()
+    previous_volume = _safe_int(previous_volume_row[0]) if previous_volume_row else None
+    previous_vwap = _safe_float(previous_derived.get("vwap")) if previous_derived else None
+
+    cursor = conn.execute(
+        """
+        SELECT * FROM option_open_interest
+        WHERE symbol = ? AND tradingsymbol = ? AND timestamp >= ? AND timestamp < ?
+        ORDER BY timestamp
+        """,
+        (symbol, tradingsymbol, bucket_start, bucket_end),
+    )
+    columns = [column[0] for column in cursor.description]
+    bucket_rows = [dict(zip(columns, row)) for row in cursor.fetchall()]
+    if not bucket_rows:
+        return []
+
+    derived_rows: List[tuple] = []
+    if previous_derived is not None:
+        gap_ts = pd.Timestamp(previous_derived["timestamp"]) + _BUCKET_WIDTH
+        while gap_ts < bucket_ts:
+            derived_rows.append(_oi_5m_row_tuple(
+                gap_ts, previous_derived, symbol, previous_vwap, 0,
+                1 if previous_vwap is not None else 0, None, None, 0,
+            ))
+            gap_ts += _BUCKET_WIDTH
+
+    bucket_volume = 0
+    traded_value = 0.0
+    for row in bucket_rows:
+        current_volume = _safe_int(row.get("volume"))
+        delta_volume = 0
+        if current_volume is not None:
+            if previous_volume is not None and current_volume >= previous_volume:
+                delta_volume = current_volume - previous_volume
+            previous_volume = current_volume
+        bucket_volume += int(max(delta_volume, 0))
+        last_price = _safe_float(row.get("last_price"))
+        if delta_volume > 0 and last_price is not None:
+            traded_value += last_price * float(delta_volume)
+
+    if bucket_volume > 0:
+        vwap = traded_value / float(bucket_volume)
+        is_carry_forward = 0
+    else:
+        vwap = previous_vwap
+        is_carry_forward = 1 if previous_vwap is not None else 0
+
+    derived_rows.append(_oi_5m_row_tuple(
+        bucket_ts,
+        bucket_rows[-1],
+        symbol,
+        vwap,
+        bucket_volume,
+        is_carry_forward,
+        bucket_rows[0]["timestamp"],
+        bucket_rows[-1]["timestamp"],
+        len(bucket_rows),
+    ))
+    return derived_rows
+
+
 def rebuild_open_interest_5m_for_rows(
     rows: List[Dict[str, Any]],
     db_path=DB_PATH,
 ) -> int:
-    """Rebuild derived 5-minute OI/VWAP rows for trading days present in raw rows."""
-    rebuild_targets = []
+    """Update derived 5-minute OI/VWAP rows for the buckets touched by new raw rows.
+
+    Only the bucket each new snapshot falls in (and any skipped buckets before
+    it) is written. If the derived table has fallen behind the raw table for a
+    symbol/day, that day is rebuilt in full with rebuild_open_interest_5m_for_day.
+    """
+    targets: Dict[tuple, set] = {}
     for row in rows or []:
-        timestamp_value = row.get("timestamp")
-        if timestamp_value is None:
+        timestamp = _floor_to_5m_bucket(row.get("timestamp"))
+        tradingsymbol = row.get("tradingsymbol")
+        if timestamp is None or not tradingsymbol:
             continue
-        timestamp = pd.Timestamp(timestamp_value)
-        if pd.isna(timestamp):
-            continue
-        rebuild_targets.append((str(row.get("symbol") or "NIFTY50"), timestamp.date()))
+        symbol = str(row.get("symbol") or "NIFTY50")
+        targets.setdefault((symbol, timestamp.date()), set()).add((str(tradingsymbol), timestamp))
 
     total_rows = 0
-    for symbol, trading_day in sorted(set(rebuild_targets)):
-        total_rows += rebuild_open_interest_5m_for_day(symbol=symbol, trading_day=trading_day, db_path=db_path)
+    for (symbol, trading_day), contract_buckets in sorted(targets.items()):
+        conn = connect(db_path)
+        try:
+            derived_rows: List[tuple] = []
+            needs_full_rebuild = False
+            for tradingsymbol, bucket_ts in sorted(contract_buckets):
+                contract_rows = _incremental_oi_5m_rows(conn, symbol, tradingsymbol, bucket_ts)
+                if contract_rows is None:
+                    needs_full_rebuild = True
+                    break
+                conn.executemany(_OI_5M_UPSERT_SQL, contract_rows)
+                derived_rows.extend(contract_rows)
+            conn.commit()
+        finally:
+            conn.close()
+
+        if needs_full_rebuild:
+            total_rows += rebuild_open_interest_5m_for_day(symbol=symbol, trading_day=trading_day, db_path=db_path)
+        else:
+            total_rows += len(derived_rows)
     return total_rows
 
 
