@@ -1,6 +1,8 @@
 #calculation of req stuff for strategies
 import math
-from typing import Optional
+import operator
+from dataclasses import dataclass
+from typing import Callable, Optional
 import numpy as np
 import pandas as pd
 from database.load_data import load_latest_data
@@ -733,6 +735,64 @@ def _hold_last_trigger(
     return pd.Series(values, index=trigger.index, dtype='float64')
 
 
+@dataclass(frozen=True)
+class _SkippingSide:
+    """One side of the skipping-level rule.
+
+    The level updates on bars where close breaks the 5-bar mean of
+    band_source, taking the 7-bar extreme of level_source moved away from
+    price by filter_pct; otherwise it holds its previous value.
+    """
+    band_col: str          # 5-bar mean column, e.g. 'sma_5_high'
+    band_source: str       # column the band averages
+    close_breaks_band: Callable[[pd.Series, pd.Series], pd.Series]
+    level_source: str      # column the 7-bar extreme is taken over
+    level_extreme: str     # 'min' or 'max'
+    filter_sign: int       # -1 moves the level below price, +1 above
+    level_col: str         # output column, 'SL' or 'SH'
+
+
+_SKIP_BAND_WINDOW = 5
+_SKIP_LEVEL_WINDOW = 7
+
+_SKIPPING_LOW = _SkippingSide(
+    band_col='sma_5_high', band_source='high', close_breaks_band=operator.gt,
+    level_source='low', level_extreme='min', filter_sign=-1, level_col='SL',
+)
+_SKIPPING_HIGH = _SkippingSide(
+    band_col='sma_5_low', band_source='low', close_breaks_band=operator.lt,
+    level_source='high', level_extreme='max', filter_sign=+1, level_col='SH',
+)
+
+
+def _add_skipping_level(
+    df: pd.DataFrame,
+    side: _SkippingSide,
+    filter_pct: float,
+    initial_level: Optional[float],
+) -> pd.DataFrame:
+    required_cols = {'high', 'low', 'close'}
+    missing_cols = sorted(required_cols.difference(df.columns))
+    if missing_cols:
+        raise ValueError(f"DataFrame must contain columns: {missing_cols}")
+
+    df = df.copy()
+
+    # Ensure timestamp index is unique and sorted
+    df = df[~df.index.duplicated(keep='last')].sort_index()
+
+    if side.band_col not in df.columns:
+        df[side.band_col] = df[side.band_source].rolling(window=_SKIP_BAND_WINDOW, min_periods=1).mean()
+
+    seed = _resolve_initial_skip_level(df, initial_level, side.level_col, side.level_col.lower())
+    trigger = side.close_breaks_band(df['close'], df[side.band_col])
+    rolling = df[side.level_source].rolling(window=_SKIP_LEVEL_WINDOW, min_periods=1)
+    level = getattr(rolling, side.level_extreme)() * (1 + side.filter_sign * filter_pct)
+    df[side.level_col] = _hold_last_trigger(trigger, level, seed)
+
+    return df
+
+
 def nifty_skipping_low(
     df: pd.DataFrame,
     filter_pct: float = 0.0005,
@@ -752,25 +812,8 @@ def nifty_skipping_low(
     Returns:
         DataFrame with new columns 'sma_5_high' and 'SL' (skipping low)
     """
-    required_cols = {'high', 'low', 'close'}
-    missing_cols = sorted(required_cols.difference(df.columns))
-    if missing_cols:
-        raise ValueError(f"DataFrame must contain columns: {missing_cols}")
+    return _add_skipping_level(df, _SKIPPING_LOW, filter_pct, initial_sl)
 
-    df = df.copy()
-
-    # Ensure timestamp index is unique and sorted
-    df = df[~df.index.duplicated(keep='last')].sort_index()
-
-    if 'sma_5_high' not in df.columns:
-        df['sma_5_high'] = df['high'].rolling(window=5, min_periods=1).mean()
-
-    seed_sl = _resolve_initial_skip_level(df, initial_sl, 'SL', 'sl')
-    trigger = df['close'] > df['sma_5_high']
-    level = df['low'].rolling(window=7, min_periods=1).min() * (1 - filter_pct)
-    df['SL'] = _hold_last_trigger(trigger, level, seed_sl)
-
-    return df
 
 def nifty_skipping_high(
     df: pd.DataFrame,
@@ -784,29 +827,11 @@ def nifty_skipping_high(
     Otherwise, SH holds its previous value.
 
     Parameters:
-        df: DataFrame with a DatetimeIndex and columns 'high', 'close'
+        df: DataFrame with a DatetimeIndex and columns 'high', 'low', 'close'
         filter_pct: Optional filter percentage above the highest high
         initial_sh: Optional seed value for incremental recomputation
 
     Returns:
         DataFrame with new columns 'sma_5_low' and 'SH' (skipping high)
     """
-    required_cols = {'high', 'low', 'close'}
-    missing_cols = sorted(required_cols.difference(df.columns))
-    if missing_cols:
-        raise ValueError(f"DataFrame must contain columns: {missing_cols}")
-
-    df = df.copy()
-
-    # Ensure timestamp index is unique and sorted
-    df = df[~df.index.duplicated(keep='last')].sort_index()
-
-    if 'sma_5_low' not in df.columns:
-        df['sma_5_low'] = df['low'].rolling(window=5, min_periods=1).mean()
-
-    seed_sh = _resolve_initial_skip_level(df, initial_sh, 'SH', 'sh')
-    trigger = df['close'] < df['sma_5_low']
-    level = df['high'].rolling(window=7, min_periods=1).max() * (1 + filter_pct)
-    df['SH'] = _hold_last_trigger(trigger, level, seed_sh)
-
-    return df
+    return _add_skipping_level(df, _SKIPPING_HIGH, filter_pct, initial_sh)

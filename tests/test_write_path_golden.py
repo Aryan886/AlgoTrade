@@ -13,6 +13,7 @@ import pandas as pd
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.append(ROOT)
+sys.path.append(os.path.join(ROOT, "tests", "fixtures", "issue13"))
 
 from core.indicators import nifty_skipping_high, nifty_skipping_low  # noqa: E402
 from utils.db_func import (  # noqa: E402
@@ -23,49 +24,38 @@ from utils.db_func import (  # noqa: E402
     store_vix_data_bulk,
 )
 from utils.db_setup import create_tables  # noqa: E402
-
-FIXTURES = os.path.join(ROOT, "tests", "fixtures", "issue13")
+from golden_io import dump_table as _dump, fixture_path, read_csv, write_csv  # noqa: E402
 
 
 def _read(name, parse_index=False):
-    return pd.read_csv(
-        os.path.join(FIXTURES, name),
-        index_col=0,
-        parse_dates=parse_index,
-        float_precision="round_trip",
-    )
+    return read_csv(fixture_path(name), parse_index=parse_index)
 
 
 def _roundtrip(df):
     """Pass output through the same CSV encoding the goldens use."""
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "out.csv")
-        df.to_csv(path, float_format="%.17g")
-        return pd.read_csv(path, index_col=0, float_precision="round_trip")
+        write_csv(df, path)
+        return read_csv(path)
 
 
-def _dump(db_path, table):
-    conn = sqlite3.connect(db_path)
-    try:
-        cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})") if r[1] != "id"]
-        df = pd.read_sql_query(
-            f"SELECT {', '.join(cols)} FROM {table} ORDER BY symbol, timestamp, rowid", conn
-        )
-    finally:
-        conn.close()
-    return df.set_index("timestamp")
+class _TempDbTestCase(unittest.TestCase):
+    """Gives each test a fresh database with the full schema at self.db."""
 
-
-class WritePathGoldenTests(unittest.TestCase):
     def setUp(self):
-        self.nifty = _read("input_nifty_5m.csv", parse_index=True)
-        self.infy = _read("input_infy_5m.csv", parse_index=True)
         self._tmp = tempfile.TemporaryDirectory()
         self.db = os.path.join(self._tmp.name, "test.db")
         create_tables(self.db)
 
     def tearDown(self):
         self._tmp.cleanup()
+
+
+class WritePathGoldenTests(_TempDbTestCase):
+    def setUp(self):
+        super().setUp()
+        self.nifty = _read("input_nifty_5m.csv", parse_index=True)
+        self.infy = _read("input_infy_5m.csv", parse_index=True)
 
     def assertMatchesGolden(self, df, golden_name):
         pd.testing.assert_frame_equal(_roundtrip(df), _read(golden_name), check_exact=True)
@@ -152,6 +142,70 @@ class WritePathGoldenTests(unittest.TestCase):
         store_vix_data_bulk(pd.DataFrame({"vix": self.nifty["high"].iloc[:30] / 1000.0}),
                             symbol="INDIAVIX", db_path=self.db)
         self.assertMatchesGolden(_dump(self.db, "vix_data"), "golden_vix_data_alt.csv")
+
+
+class WritePathEdgeCaseTests(_TempDbTestCase):
+    """Edge cases outside the golden sample; expected results were taken
+    from the loop implementation on main (6dd7256)."""
+
+    def setUp(self):
+        super().setUp()
+        self.index = pd.DatetimeIndex(
+            pd.date_range("2026-03-10 09:15", periods=2, freq="5min"), name="timestamp"
+        )
+
+    def _candles(self, index=None):
+        return pd.DataFrame(
+            {"open": [1.0, 1.0], "high": [2.0, 2.0], "low": [1.0, 1.0], "close": [1.5, 1.5]},
+            index=self.index if index is None else index,
+        )
+
+    def _stored(self, table, columns):
+        conn = sqlite3.connect(self.db)
+        try:
+            return conn.execute(f"SELECT {columns} FROM {table} ORDER BY timestamp").fetchall()
+        finally:
+            conn.close()
+
+    def test_store_market_data_case_variant_duplicate_columns_store_nothing_for_that_field(self):
+        # 'open' and 'OPEN' both become 'open', which is ambiguous.
+        df = self._candles()
+        df["OPEN"] = [9.0, 9.0]
+        store_market_data(df, symbol="BANKNIFTY", interval="5m", db_path=self.db)
+        self.assertEqual(self._stored("market_data_5m", "open, high"), [(None, 2.0), (None, 2.0)])
+
+    def test_store_market_data_stores_nothing_for_a_non_numeric_value(self):
+        df = self._candles()
+        df["open"] = ["x", "1.0"]
+        store_market_data(df, symbol="BANKNIFTY", interval="5m", db_path=self.db)
+        self.assertEqual(self._stored("market_data_5m", "open"), [(None,), (1.0,)])
+
+    def test_store_equity_data_rejects_a_non_numeric_value(self):
+        df = self._candles()
+        df["open"] = ["x", "1.0"]
+        df["volume"] = [1, 1]
+        with self.assertRaises(ValueError):
+            store_equity_data(df, symbol="INFY", interval="5m", db_path=self.db)
+        self.assertEqual(self._stored("equity_data_5m", "open"), [])
+
+    def test_store_vix_data_bulk_rejects_a_non_numeric_value(self):
+        with self.assertRaises(ValueError):
+            store_vix_data_bulk(pd.DataFrame({"vix_value": ["x", 1.0]}, index=self.index),
+                                symbol="INDIAVIX", db_path=self.db)
+        self.assertEqual(self._stored("vix_data", "vix_value"), [])
+
+    def test_store_market_data_rejects_a_missing_timestamp(self):
+        df = self._candles(pd.DatetimeIndex([self.index[0], pd.NaT], name="timestamp"))
+        with self.assertRaises(ValueError):
+            store_market_data(df, symbol="BANKNIFTY", interval="5m", db_path=self.db)
+        self.assertEqual(self._stored("market_data_5m", "open"), [])
+
+    def test_store_vix_data_bulk_rejects_a_missing_timestamp(self):
+        with self.assertRaises(ValueError):
+            store_vix_data_bulk(pd.DataFrame({"vix_value": [1.0, 2.0]},
+                                             index=pd.DatetimeIndex([self.index[0], pd.NaT])),
+                                symbol="INDIAVIX", db_path=self.db)
+        self.assertEqual(self._stored("vix_data", "vix_value"), [])
 
 
 if __name__ == "__main__":

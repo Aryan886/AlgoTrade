@@ -412,51 +412,67 @@ def fetch_last_non_null_skip_level(
     row = cursor.fetchone()
     return float(row[0]) if row and row[0] is not None else None
 
+_TS_FORMAT = "%Y-%m-%d %H:%M:%S"
+
+
 def _write_from_string(write_from) -> Optional[str]:
     """Stored-timestamp form of a 'write rows from here on' cutoff."""
     if write_from is None:
         return None
     if hasattr(write_from, 'strftime'):
-        return write_from.strftime("%Y-%m-%d %H:%M:%S")
+        return write_from.strftime(_TS_FORMAT)
     return str(write_from)
 
 
-_TS_FORMAT = "%Y-%m-%d %H:%M:%S"
+def _rows_at_or_after(rows: List[tuple], write_from) -> List[tuple]:
+    """Rows whose stored timestamp (first field) is at or after write_from;
+    all rows when write_from is None."""
+    cutoff = _write_from_string(write_from)
+    if cutoff is None:
+        return list(rows)
+    return [row for row in rows if row[0] >= cutoff]
 
 
 def _timestamp_strings(values) -> List[str]:
-    """Stored form of each timestamp: strftime where it has one, else str."""
+    """Stored form of each timestamp: strftime where it has one, else str.
+
+    A missing timestamp (NaT) raises ValueError, as NaT.strftime does.
+    """
     values = pd.Series(values)
     if pd.api.types.is_datetime64_any_dtype(values):
+        if values.isna().any():
+            raise ValueError("NaTType does not support strftime")
         return values.dt.strftime(_TS_FORMAT).tolist()
     return [v.strftime(_TS_FORMAT) if hasattr(v, 'strftime') else str(v) for v in values]
 
 
 def _floats_or_none(values) -> List[Optional[float]]:
-    """Column as floats, with missing values as None for SQLite."""
-    values = pd.to_numeric(pd.Series(values), errors='coerce').astype('float64')
+    """Column as floats, with missing values as None for SQLite.
+
+    A value that is present but not numeric raises ValueError, as float() does.
+    """
+    values = pd.to_numeric(pd.Series(values), errors='raise').astype('float64')
     return [None if pd.isna(v) else v for v in values.tolist()]
 
 
 def _column_floats(df: pd.DataFrame, column_name: str) -> List[Optional[float]]:
-    """Floats for column_name matched case-insensitively.
+    """Floats for column_name matched case-insensitively, never raising.
 
     Columns are tried with the exact name first, then the other spellings in
     frame order; each row takes the first non-missing value. A value that is
-    present but not numeric gives None for that row. A name that appears more
-    than once in the frame is ambiguous and gives None throughout.
+    present but not numeric gives None for that row. A row that reaches a
+    name appearing more than once in the frame (ambiguous) gives None.
     """
     candidates = [column_name] if column_name in df.columns else []
     lower_name = str(column_name).lower()
     candidates += [c for c in df.columns if c not in candidates and str(c).lower() == lower_name]
 
-    if any(isinstance(df[c], pd.DataFrame) for c in candidates):
-        return [None] * len(df)
-
     result = pd.Series(np.nan, index=df.index, dtype='float64')
     decided = pd.Series(False, index=df.index)
     for col in candidates:
         raw = df[col]
+        if isinstance(raw, pd.DataFrame):
+            break  # every undecided row stays None
         take = ~decided & raw.notna()
         result[take] = pd.to_numeric(raw[take], errors='coerce')
         decided |= take
@@ -486,7 +502,6 @@ def store_market_data(df, symbol: str = 'NIFTY50', interval: str = '5m', vix_val
     With write_from, indicators are still computed over the whole frame but
     only rows at or after that timestamp are written.
     """
-    write_from_str = _write_from_string(write_from)
     table_name = f"market_data_{interval}"
     ensure_db_dir(db_path)
     conn = connect(db_path)
@@ -628,10 +643,7 @@ def store_market_data(df, symbol: str = 'NIFTY50', interval: str = '5m', vix_val
                 'donchian_upper', 'donchian_lower', 'donchian_mid', 'SL', 'SH',
             )),
         ]
-        rows = [
-            row for row in zip(*columns)
-            if write_from_str is None or row[0] >= write_from_str
-        ]
+        rows = _rows_at_or_after(zip(*columns), write_from)
 
         if not rows:
             print(f"No market data rows to store in {table_name}.")
@@ -735,7 +747,6 @@ def store_vix_data_bulk(df, symbol: str, db_path=DB_PATH):
         db_path: Database path
     """
     ensure_db_dir(db_path)
-    conn = connect(db_path)
 
     # 'vix_value' wins whenever the column exists, even where it is missing.
     vix_column = next((c for c in ('vix_value', 'vix') if c in df.columns), None)
@@ -746,6 +757,7 @@ def store_vix_data_bulk(df, symbol: str, db_path=DB_PATH):
         if vix is not None
     ]
 
+    conn = connect(db_path)
     try:
         conn.executemany("""
             INSERT INTO vix_data (timestamp, symbol, vix_value)
@@ -2453,14 +2465,13 @@ def store_sma_from_df(df: pd.DateOffset, symbol : str, interval: str, db_path= D
     df = df.copy()
     df.columns = [col.lower() for col in df.columns]
     df_smas = compute_smas_with_high_low(df)
-    write_from_str = _write_from_string(write_from)
 
-    rows = [
-        row for row in _rows_from_columns(
+    rows = _rows_at_or_after(
+        _rows_from_columns(
             df_smas, symbol, ['sma_5', 'sma_5_high', 'sma_5_low', 'sma_20', 'sma_50', 'sma_200']
-        )
-        if write_from_str is None or row[0] >= write_from_str
-    ]
+        ),
+        write_from,
+    )
 
     conn = connect(db_path)
     try:

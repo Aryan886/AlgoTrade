@@ -32,27 +32,14 @@ from utils.db_func import (  # noqa: E402
     store_vix_data_bulk,
 )
 from utils.db_setup import create_tables  # noqa: E402
+from golden_io import FIXTURES_DIR, dump_table as _dump, fixture_path, write_csv  # noqa: E402
 
-HERE = os.path.dirname(os.path.abspath(__file__))
 SOURCE_DB = os.path.join(ROOT, "db", "trading_bot.db")
 START, END = "2026-03-02", "2026-03-07"
-FLOAT_FMT = "%.17g"
 
 
 def _save(df, name):
-    df.to_csv(os.path.join(HERE, name), float_format=FLOAT_FMT)
-
-
-def _dump(db_path, table):
-    conn = sqlite3.connect(db_path)
-    try:
-        cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})") if r[1] != "id"]
-        df = pd.read_sql_query(
-            f"SELECT {', '.join(cols)} FROM {table} ORDER BY symbol, timestamp, rowid", conn
-        )
-    finally:
-        conn.close()
-    return df.set_index("timestamp")
+    write_csv(df, fixture_path(name))
 
 
 def build_inputs():
@@ -130,7 +117,7 @@ def main():
         store_vix_data_bulk(vix_alt, symbol="INDIAVIX", db_path=alt_db)
         _save(_dump(alt_db, "vix_data"), "golden_vix_data_alt.csv")
 
-    print("Goldens written to", HERE)
+    print("Goldens written to", FIXTURES_DIR)
 
 
 if __name__ == "__main__":
